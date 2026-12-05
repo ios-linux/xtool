@@ -84,7 +84,12 @@ public struct OriginalHostCompiler: Sendable {
             "-module-name", request.moduleName,
             "-swift-version", request.swiftLanguageMode,
             "-parse-as-library",
+            "-Xfrontend", "-enable-cross-import-overlays",
         ]
+        // The SDK's Swift resource directory supplies the target's Clang importer resources.
+        if let swiftResourcesPath = request.destination.swiftResourcesPath {
+            args += ["-resource-dir", swiftResourcesPath]
+        }
         args += request.configuration == .release ? ["-O"] : ["-Onone", "-g"]
         if let bridgingHeader = request.bridgingHeader {
             args += ["-import-objc-header", bridgingHeader.path]

@@ -35,6 +35,7 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
     public let gradleTarget: String
     public let sdkRootPath: String?
     public let toolsetBinPath: String?
+    public let swiftResourcesPath: String?
     public let swiftPlatformLibPath: String?
 
     public var isSimulator: Bool {
@@ -92,6 +93,7 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
             gradleTarget: gradleTarget,
             sdkRootPath: paths.sdkRoot?.path,
             toolsetBinPath: paths.toolsetBin?.path,
+            swiftResourcesPath: paths.swiftResources?.path,
             swiftPlatformLibPath: paths.swiftPlatformLib?.path
         )
     }
@@ -118,12 +120,14 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
     private struct ResolvedSDKPaths {
         let sdkRoot: URL?
         let toolsetBin: URL?
+        let swiftResources: URL?
         let swiftPlatformLib: URL?
     }
 
     private struct SwiftSDKManifest: Decodable {
         struct TripleEntry: Decodable {
             let sdkRootPath: String?
+            let swiftResourcesPath: String?
         }
         let targetTriples: [String: TripleEntry]
     }
@@ -137,18 +141,29 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
             #if os(macOS)
             return resolveMacOSHostSDKPaths(platform: platform)
             #else
-            return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftPlatformLib: nil)
+            return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftResources: nil, swiftPlatformLib: nil)
             #endif
         }
         let bundle = darwinSDK.bundle
         let manifestURL = bundle.appendingPathComponent("swift-sdk.json")
-        var sdkRoot: URL?
-        if let data = try? Data(contentsOf: manifestURL),
-           let manifest = try? JSONDecoder().decode(SwiftSDKManifest.self, from: data),
-           let relative = manifest.targetTriples[sdkKey]?.sdkRootPath {
-            let candidate = URL(fileURLWithPath: relative, relativeTo: bundle).standardizedFileURL
+        let manifest = (try? Data(contentsOf: manifestURL))
+            .flatMap { try? JSONDecoder().decode(SwiftSDKManifest.self, from: $0) }
+        let entry = manifest?.targetTriples[sdkKey]
+        let manifestSDK = entry?.sdkRootPath.map {
+            URL(fileURLWithPath: $0, relativeTo: bundle).standardizedFileURL
+        }
+        let manifestResources = entry?.swiftResourcesPath.map {
+            URL(fileURLWithPath: $0, relativeTo: bundle).standardizedFileURL
+        }
+        var sdkRoot = manifestSDK.flatMap { $0.dirExists ? $0 : nil }
+        var swiftResources = manifestResources.flatMap { $0.dirExists ? $0 : nil }
+        if swiftResources == nil {
+            let candidate = bundle.appendingPathComponent(
+                "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift",
+                isDirectory: true
+            )
             if candidate.dirExists {
-                sdkRoot = candidate
+                swiftResources = candidate
             }
         }
         if sdkRoot == nil {
@@ -174,6 +189,7 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
         return ResolvedSDKPaths(
             sdkRoot: sdkRoot,
             toolsetBin: toolsetBin,
+            swiftResources: swiftResources,
             swiftPlatformLib: swiftPlatformLib
         )
     }
@@ -191,12 +207,12 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
             try proc.run()
             proc.waitUntilExit()
             guard proc.terminationStatus == 0 else {
-                return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftPlatformLib: nil)
+                return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftResources: nil, swiftPlatformLib: nil)
             }
             let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !out.isEmpty else {
-                return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftPlatformLib: nil)
+                return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftResources: nil, swiftPlatformLib: nil)
             }
             let sdkURL = URL(fileURLWithPath: out, isDirectory: true)
             let devDir = sdkURL
@@ -209,10 +225,11 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
             return ResolvedSDKPaths(
                 sdkRoot: sdkURL.dirExists ? sdkURL : nil,
                 toolsetBin: nil,
+                swiftResources: nil,
                 swiftPlatformLib: swiftLib.dirExists ? swiftLib : nil
             )
         } catch {
-            return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftPlatformLib: nil)
+            return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftResources: nil, swiftPlatformLib: nil)
         }
     }
     #endif

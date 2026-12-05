@@ -1,5 +1,6 @@
 import Dependencies
 import Foundation
+import PackLib
 import Testing
 import XCLIUtils
 import XUtils
@@ -27,6 +28,48 @@ struct SDKBuilderTests {
         let link = frameworks.appending(path: "XCTest.framework")
         let destination = try FileManager.default.destinationOfSymbolicLink(atPath: link.path)
         #expect(destination == "../../../../../Library/Frameworks/XCTest.framework")
+    }
+
+    @Test func originalHostUsesSlimSDKSwiftResources() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.addSDK("iPhoneOS")
+        try fixture.addSDK("iPhoneSimulator")
+
+        let resourcePath = "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift"
+        let shims = fixture.app.appending(path: "Contents/\(resourcePath)/shims")
+        let moduleMap = Data("module SwiftShims { header \"SwiftShims.h\" export * }".utf8)
+        try FileManager.default.createDirectory(at: shims, withIntermediateDirectories: true)
+        try moduleMap.write(to: shims.appending(path: "module.modulemap"))
+        try Data("typedef int SwiftShimsFixture;\n".utf8).write(to: shims.appending(path: "SwiftShims.h"))
+
+        let definition = try await fixture.importDeveloper(mode: .buildSlim)
+        try JSONEncoder().encode(definition).write(to: fixture.output.appending(path: "swift-sdk.json"))
+        try FileManager.default.removeItem(at: fixture.app)
+
+        let sdk = try #require(DarwinSDK(bundle: fixture.output))
+        let destination = try AppleBuildDestination.resolve(
+            triple: "arm64-apple-ios-simulator",
+            minimumOS: "17.0",
+            darwinSDK: sdk
+        )
+        let sdkRoot = try #require(destination.sdkRootPath)
+        let resources = fixture.output.appending(path: resourcePath)
+        let installedModuleMap = try Data(contentsOf: resources.appending(path: "shims/module.modulemap"))
+        #expect(installedModuleMap == moduleMap)
+        #expect(FileManager.default.isReadableFile(atPath: resources.appending(path: "shims/SwiftShims.h").path))
+
+        let request = OriginalHostCompiler.Request(
+            moduleName: "Fixture",
+            executableName: "Fixture",
+            destination: destination,
+            configuration: .debug,
+            swiftSources: [fixture.root.appending(path: "Host.swift")],
+            outputExecutableURL: fixture.root.appending(path: "Fixture")
+        )
+        let args = OriginalHostCompiler.buildSwiftcArguments(for: request, sdkRoot: sdkRoot, objcObjects: [])
+        let flag = try #require(args.firstIndex(of: "-resource-dir"))
+        #expect(args.dropFirst(flag + 1).first == resources.path)
     }
 
     @Test(arguments: [SDKBuilder.Mode.buildSlim, .buildNormal])
