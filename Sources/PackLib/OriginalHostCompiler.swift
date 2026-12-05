@@ -177,7 +177,11 @@ public struct OriginalHostCompiler: Sendable {
         compileArgs += request.extraSwiftFlags + ["-g", "-whole-module-optimization", "-emit-object"]
         compileArgs += request.swiftSources.map(\.path) + ["-o", swiftObject.path]
         try await Subprocess.run(
-            .path(swiftc), arguments: .init(compileArgs), output: .currentStandardOutput, error: .currentStandardError
+            .path(swiftc),
+            arguments: .init(compileArgs),
+            environment: HostToolEnvironment.child(),
+            output: .currentStandardOutput,
+            error: .currentStandardError
         ).checkSuccess()
 
         var objects = [swiftObject.path]
@@ -187,11 +191,18 @@ public struct OriginalHostCompiler: Sendable {
             objects.append(object.path)
         }
         var linkArgs = ["-sdk", sdkRoot, "-target", request.destination.clangTriple]
+        if let swiftResourcesPath = request.destination.swiftResourcesPath {
+            linkArgs += ["-resource-dir", swiftResourcesPath]
+        }
         linkArgs += Self.frameworkAndLinkerFlags(for: request, sdkRoot: sdkRoot)
         linkArgs += request.extraSwiftFlags + request.extraLinkerFlags.flatMap { ["-Xlinker", $0] }
         linkArgs += objects + ["-o", request.outputExecutableURL.path]
         try await Subprocess.run(
-            .path(swiftc), arguments: .init(linkArgs), output: .currentStandardOutput, error: .currentStandardError
+            .path(swiftc),
+            arguments: .init(linkArgs),
+            environment: HostToolEnvironment.child(),
+            output: .currentStandardOutput,
+            error: .currentStandardError
         ).checkSuccess()
         return request.outputExecutableURL
     }
@@ -222,6 +233,7 @@ public struct OriginalHostCompiler: Sendable {
         try await Subprocess.run(
             .name("clang"),
             arguments: .init(args),
+            environment: HostToolEnvironment.child(),
             output: .currentStandardOutput,
             error: .currentStandardError
         )
@@ -241,6 +253,7 @@ public struct OriginalHostCompiler: Sendable {
         try await Subprocess.run(
             .path(swiftcPath),
             arguments: .init(args),
+            environment: HostToolEnvironment.child(),
             output: .currentStandardOutput,
             error: .currentStandardError
         )

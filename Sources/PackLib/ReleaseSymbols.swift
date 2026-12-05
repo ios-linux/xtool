@@ -12,9 +12,12 @@ package enum ReleaseSymbols {
     }
 
     package static func publish(for executable: URL, bundle: URL, tool: URL?) async throws {
-        guard let tool else { return }
         let output = bundle.deletingLastPathComponent().appendingPathComponent(bundle.lastPathComponent + ".dSYM")
         let manager = FileManager.default
+        guard let tool else {
+            if manager.fileExists(atPath: output.path) { try manager.removeItem(at: output) }
+            return
+        }
         let work = bundle.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
         try manager.createDirectory(at: work, withIntermediateDirectories: false)
         defer { try? manager.removeItem(at: work) }

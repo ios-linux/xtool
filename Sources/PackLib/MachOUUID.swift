@@ -64,23 +64,31 @@ package enum MachOUUID {
 
     private static func thin(_ data: Data) throws -> Slice {
         var header = Cursor(data)
-        switch try header.number(4) {
-        case 0xcffaedfe: header.little = true
-        case 0xfeedfacf: break
-        default: throw StringError("Expected a 64-bit Mach-O header.")
+        let magic = try header.number(4)
+        let is64Bit: Bool
+        switch magic {
+        case 0xcffaedfe, 0xcefaedfe:
+            header.little = true
+            is64Bit = magic == 0xcffaedfe
+        case 0xfeedfacf, 0xfeedface:
+            is64Bit = magic == 0xfeedfacf
+        default: throw StringError("Expected a Mach-O header.")
         }
         let cpu = UInt32(try header.number(4))
         let subtype = UInt32(try header.number(4))
         _ = try header.take(4)
         let count = try header.number(4)
         let length = try header.number(4)
-        _ = try header.take(8)
+        _ = try header.take(is64Bit ? 8 : 4)
+        let alignment: UInt64 = is64Bit ? 8 : 4
         var commands = Cursor(try header.take(Int(length)), little: header.little)
         var uuid: UUID?
         for _ in 0..<count {
             let kind = try commands.number(4)
             let size = try commands.number(4)
-            guard size >= 8, size.isMultiple(of: 8) else { throw StringError("Invalid Mach-O command size.") }
+            guard size >= 8, size.isMultiple(of: alignment) else {
+                throw StringError("Invalid Mach-O command size.")
+            }
             let payload = try commands.take(Int(size) - 8)
             if kind == 0x1b {
                 guard size == 24, uuid == nil else { throw StringError("Invalid LC_UUID command.") }

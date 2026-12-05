@@ -69,7 +69,30 @@ struct SDKBuilderTests {
         )
         let args = OriginalHostCompiler.buildSwiftcArguments(for: request, sdkRoot: sdkRoot, objcObjects: [])
         let flag = try #require(args.firstIndex(of: "-resource-dir"))
-        #expect(args.dropFirst(flag + 1).first == resources.path)
+        #expect(args.dropFirst(flag + 1).first == resources.standardizedFileURL.path)
+
+        let customResources = fixture.output.appending(path: "CustomSwiftResources")
+        try FileManager.default.createDirectory(at: customResources, withIntermediateDirectories: true)
+        var overridden = definition
+        for (triple, var entry) in overridden.targetTriples {
+            entry.swiftResourcesPath = "CustomSwiftResources"
+            overridden.targetTriples[triple] = entry
+        }
+        try JSONEncoder().encode(overridden).write(to: fixture.output.appending(path: "swift-sdk.json"))
+        let customDest = try AppleBuildDestination.resolve(
+            triple: "arm64-apple-ios-simulator",
+            minimumOS: "17.0",
+            darwinSDK: sdk
+        )
+        #expect(customDest.swiftResourcesPath == customResources.standardizedFileURL.path)
+
+        try FileManager.default.removeItem(at: fixture.output.appending(path: "swift-sdk.json"))
+        let fallbackDest = try AppleBuildDestination.resolve(
+            triple: "arm64-apple-ios-simulator",
+            minimumOS: "17.0",
+            darwinSDK: sdk
+        )
+        #expect(fallbackDest.swiftResourcesPath == resources.standardizedFileURL.path)
     }
 
     @Test(arguments: [SDKBuilder.Mode.buildSlim, .buildNormal])
