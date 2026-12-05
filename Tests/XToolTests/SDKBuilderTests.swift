@@ -119,6 +119,12 @@ struct SDKBuilderTests {
         await #expect(throws: Console.Error.self) {
             try await fixture.importDeveloper(mode: .buildSlim)
         }
+
+        // A directory named libSystem.tbd must also be rejected.
+        try FileManager.default.createDirectory(at: libSystem, withIntermediateDirectories: false)
+        await #expect(throws: Console.Error.self) {
+            try await fixture.importDeveloper(mode: .buildSlim)
+        }
     }
 
     private struct Fixture {

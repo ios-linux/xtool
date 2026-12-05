@@ -431,7 +431,7 @@ struct SDKBuilder {
 
     private static let expectedXcodeChildren = ["Info.plist", "version.plist", "Developer"]
 
-    // swiftlint:disable:next cyclomatic_complexity function_body_length
+    // swiftlint:disable:next cyclomatic_complexity
     func installDeveloper(in output: URL) async throws -> SDKDefinition {
         let dev = output.appendingPathComponent("Developer")
 
@@ -632,7 +632,13 @@ struct SDKBuilder {
         }
 
         let libSystem = root.appending(path: "usr/lib/libSystem.tbd")
-        guard FileManager.default.fileExists(atPath: libSystem.path) else {
+        let resolvedLibSystem = libSystem.resolvingSymlinksInPath()
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: resolvedLibSystem.path, isDirectory: &isDir),
+              !isDir.boolValue,
+              (try? resolvedLibSystem.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+              let payload = try? Data(contentsOf: resolvedLibSystem),
+              !payload.isEmpty else {
             throw Console.Error("Missing essential SDK payload for \(platform.rawValue) at '\(libSystem.path)'")
         }
     }
