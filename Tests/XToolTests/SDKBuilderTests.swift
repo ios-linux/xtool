@@ -30,6 +30,40 @@ struct SDKBuilderTests {
         #expect(destination == "../../../../../Library/Frameworks/XCTest.framework")
     }
 
+    @Test(arguments: ["arm64-apple-ios", "arm64-apple-ios-simulator"])
+    func originalHostSelectsBundledMachOLinker(triple: String) throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let bin = fixture.output.appending(path: "toolset/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let sdk = try #require(DarwinSDK(bundle: fixture.output))
+        let destination = try AppleBuildDestination.resolve(triple: triple, minimumOS: "16.0", darwinSDK: sdk)
+        func arguments(_ flags: [String] = []) -> [String] {
+            let request = OriginalHostCompiler.Request(
+                moduleName: "Host", executableName: "Host", destination: destination,
+                configuration: .release, swiftSources: [fixture.root.appending(path: "Host.swift")],
+                extraSwiftFlags: flags, outputExecutableURL: fixture.root.appending(path: "Host")
+            )
+            return OriginalHostCompiler.buildSwiftcArguments(for: request, sdkRoot: fixture.root.path, objcObjects: [])
+        }
+        #expect(!arguments().contains { $0.hasPrefix("-use-ld=") || $0.hasPrefix("-ld-path=") || $0 == "-Xclang-linker" })
+        let linker = bin.appending(path: "ld64.lld")
+        try Data().write(to: linker)
+        let args = arguments()
+        let selection = args.filter { $0.hasPrefix("-use-ld=") || $0.hasPrefix("-ld-path=") }
+        #expect(selection == ["-use-ld=lld", "-ld-path=\(linker.path)"])
+        let forwarded = zip(args, args.dropFirst()).filter { $0.0 == "-Xclang-linker" }.map { $0.1 }
+        #expect(forwarded == ["-isysroot", fixture.root.path])
+        for flags in [
+            ["-use-ld=/custom/ld"], ["-ld-path=/custom/ld"],
+            ["-Xclang-linker", "--ld-path=/custom/ld"], ["-Xclang-linker", "-fuse-ld=custom"],
+        ] {
+            let custom = arguments(flags)
+            #expect(flags.allSatisfy { custom.contains($0) })
+            #expect(selection.allSatisfy { !custom.contains($0) })
+        }
+    }
+
     @Test func originalHostUsesSlimSDKSwiftResources() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

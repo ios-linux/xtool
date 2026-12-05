@@ -136,6 +136,9 @@ public struct GradleFrameworkProducer: Sendable {
             args.append(contentsOf: extra)
         }
 
+        let defaults = Self.frameworkPropertyDefaults(configuration: configuration, arguments: args, projectRoot: projectRoot)
+        args.insert(contentsOf: defaults, at: 0)
+
         try await Subprocess.run(
             .path(FilePath(wrapperURL.path)),
             arguments: .init(args),
@@ -174,6 +177,87 @@ public struct GradleFrameworkProducer: Sendable {
             linkage: detected,
             composeResourcesURL: resourcesURL
         )
+    }
+
+    static func frameworkPropertyDefaults(
+        configuration: BuildConfiguration, arguments: [String], projectRoot: URL
+    ) -> [String] {
+        #if os(Linux)
+        if configuration == .debug { return debugSteppingDefault(arguments: arguments, projectRoot: projectRoot) }
+        #endif
+        return []
+    }
+
+    // -P overrides gradle.properties, environment and system properties. Supply it only as a default.
+    static func debugSteppingDefault(
+        arguments: [String], projectRoot: URL, environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String] {
+        let key = "kotlin.native.binary.enableDebugTransparentStepping"
+        let systemKey = "org.gradle.project." + key
+        let prefixes = [
+            "-P", "-P=", "--project-prop=", "",
+            "-Dorg.gradle.project.", "-D=org.gradle.project.", "--system-prop=org.gradle.project.", "org.gradle.project.",
+        ]
+        if arguments.contains(where: { arg in
+            prefixes.contains { arg == $0 + key || arg.hasPrefix($0 + key + "=") }
+        }) { return [] }
+        if environment["ORG_GRADLE_PROJECT_" + key] != nil { return [] }
+        let jvmOptions = ["GRADLE_OPTS", "JAVA_OPTS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"]
+        if jvmOptions.contains(where: { environment[$0]?.contains(systemKey) == true }) { return [] }
+
+        let dirs = propertyDirectories(arguments: arguments, projectRoot: projectRoot, environment: environment)
+        for dir in dirs {
+            for filename in ["gradle.properties", "local.properties"] {
+                if declaresProperty(key, in: dir.appendingPathComponent(filename)) { return [] }
+            }
+        }
+        return ["-P" + key + "=false"]
+    }
+
+    private static func propertyDirectories(arguments: [String], projectRoot: URL, environment: [String: String]) -> [URL] {
+        var project = projectRoot
+        let defaultHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gradle").path
+        var userHome = environment["GRADLE_USER_HOME"] ?? defaultHome
+        for (index, arg) in arguments.enumerated() {
+            func value(short: String, long: String) -> String? {
+                if arg == short || arg == long { return arguments.dropFirst(index + 1).first }
+                if arg.hasPrefix(long + "=") { return String(arg.dropFirst(long.count + 1)) }
+                if arg.hasPrefix(short + "=") { return String(arg.dropFirst(short.count + 1)) }
+                if arg.hasPrefix(short), arg != short { return String(arg.dropFirst(short.count)) }
+                return nil
+            }
+            if let path = value(short: "-g", long: "--gradle-user-home") { userHome = path }
+            if let path = value(short: "-p", long: "--project-dir") {
+                project = URL(fileURLWithPath: path, isDirectory: true, relativeTo: projectRoot).standardizedFileURL
+            }
+        }
+        var dirs = [URL(fileURLWithPath: userHome, isDirectory: true, relativeTo: projectRoot)]
+        if let installation = environment["GRADLE_HOME"] { dirs.append(URL(fileURLWithPath: installation)) }
+        while true {
+            dirs.append(project)
+            let parent = project.deletingLastPathComponent().standardizedFileURL
+            if project.path == "/" || parent.path == project.path { break }
+            if ["settings.gradle", "settings.gradle.kts"].contains(where: {
+                FileManager.default.fileExists(atPath: project.appendingPathComponent($0).path)
+            }) { break }
+            project = parent
+        }
+        return dirs
+    }
+
+    private static func declaresProperty(_ key: String, in file: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: file.path) else { return false }
+        guard let data = try? Data(contentsOf: file) else { return true }
+        let systemKey = "org.gradle.project." + key
+        let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
+        return lines.contains { line in
+            let text = line.drop(while: { $0.isWhitespace })
+            if text.hasPrefix("#") || text.hasPrefix("!") { return false }
+            let name = text.prefix { !$0.isWhitespace && $0 != "=" && $0 != ":" }
+            // An escaped Java property name may encode or continue the key. Leave its interpretation to Gradle.
+            if name.contains("\\") { return true }
+            return name == key || name == "systemProp." + systemKey || (name == "org.gradle.jvmargs" && text.contains(systemKey))
+        }
     }
 
     private func verifyMaterializedFramework(

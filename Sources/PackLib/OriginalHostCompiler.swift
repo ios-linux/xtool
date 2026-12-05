@@ -115,7 +115,16 @@ public struct OriginalHostCompiler: Sendable {
         if let toolsetBin = request.destination.toolsetBinPath {
             let lld = URL(fileURLWithPath: toolsetBin).appendingPathComponent("ld64.lld")
             if FileManager.default.fileExists(atPath: lld.path) {
-                args += ["-use-ld=\(lld.path)"]
+                // Clang needs the linker flavor as well as the path to the SDK trampoline.
+                // Darwin SDK metadata lookup in clang uses -isysroot, while swiftc forwards -sdk as --sysroot.
+                args += ["-Xclang-linker", "-isysroot", "-Xclang-linker", sdkRoot]
+                let selectors = ["-use-ld", "-ld-path", "--ld-path", "-fuse-ld"]
+                let hasCustomLinker = request.extraSwiftFlags.contains { flag in
+                    selectors.contains { flag == $0 || flag.hasPrefix($0 + "=") }
+                }
+                if !hasCustomLinker {
+                    args += ["-use-ld=lld", "-ld-path=\(lld.path)"]
+                }
             }
         }
         let sdkSwiftLib = URL(fileURLWithPath: sdkRoot).appendingPathComponent("usr/lib/swift")

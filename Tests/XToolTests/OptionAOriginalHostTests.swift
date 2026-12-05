@@ -110,6 +110,43 @@ import Yams
     }
 }
 
+@Test func linuxDebugSteppingDefaultRespectsGradleOverrides() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data().write(to: root.appending(path: "settings.gradle"))
+    let key = "kotlin.native.binary.enableDebugTransparentStepping"
+    func flags(_ args: [String] = [], _ env: [String: String] = [:]) -> [String] {
+        let environment = ["GRADLE_USER_HOME": root.path].merging(env) { _, new in new }
+        return GradleFrameworkProducer.debugSteppingDefault(arguments: args, projectRoot: root, environment: environment)
+    }
+    #expect(flags(["-P" + key + "Extra=true"]) == ["-P" + key + "=false"])
+    let prop = key + "=true"
+    let systemProp = "org.gradle.project." + prop
+    for args in [
+        ["-P" + prop], ["-P=" + prop], ["-P", prop], ["--project-prop", prop], ["--project-prop=" + prop],
+        ["-D" + systemProp], ["-D=" + systemProp], ["-D", systemProp],
+        ["--system-prop", systemProp], ["--system-prop=" + systemProp],
+    ] {
+        #expect(flags(args).isEmpty)
+    }
+    #expect(flags([], ["ORG_GRADLE_PROJECT_" + key: "true"]).isEmpty)
+    #expect(GradleFrameworkProducer.frameworkPropertyDefaults(configuration: .release, arguments: [], projectRoot: root).isEmpty)
+    #if os(macOS)
+    #expect(GradleFrameworkProducer.frameworkPropertyDefaults(configuration: .debug, arguments: [], projectRoot: root).isEmpty)
+    #endif
+    let home = root.appending(path: "custom-home", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try Data(prop.utf8).write(to: home.appending(path: "gradle.properties"))
+    #expect(flags(["-g=" + home.path]).isEmpty)
+
+    let props = root.appending(path: "gradle.properties")
+    try Data(("# " + key + "=true\n").utf8).write(to: props)
+    #expect(flags() == ["-P" + key + "=false"])
+    try Data((key + " : true\n").utf8).write(to: props)
+    #expect(flags().isEmpty)
+}
+
 @Test func gradleFrameworkProducerResolvesDefaultTasksAndOutputs() throws {
     let sim = try AppleBuildDestination.resolve(triple: "arm64-apple-ios-simulator", minimumOS: "16.0")
     let dev = try AppleBuildDestination.resolve(triple: "arm64-apple-ios", minimumOS: "16.0")
