@@ -22,6 +22,7 @@ public struct GradleFrameworkProducer: Sendable {
             return try validatePrebuilt(
                 config: config,
                 bundleID: bundleID,
+                destination: destination,
                 workingDirectory: workingDirectory
             )
         case .gradle:
@@ -66,13 +67,19 @@ public struct GradleFrameworkProducer: Sendable {
     private func validatePrebuilt(
         config: PackSchema.FrameworkConfig,
         bundleID: String,
+        destination: AppleBuildDestination,
         workingDirectory: URL
     ) throws -> StagedFramework {
         guard let rawPath = config.frameworkPath, !rawPath.isEmpty else {
             throw StringError("Prebuilt framework '\(config.name)' requires frameworkPath.")
         }
         let frameworkURL = resolvePath(rawPath, relativeTo: workingDirectory)
-        let detected = try verifyMaterializedFramework(at: frameworkURL, name: config.name, expected: config.linkage)
+        let detected = try verifyMaterializedFramework(
+            at: frameworkURL,
+            name: config.name,
+            architecture: destination.architecture,
+            expected: config.linkage
+        )
         let resourcesURL = try validateComposeResources(config.composeResourcesPath, relativeTo: workingDirectory)
         return StagedFramework(
             name: config.name,
@@ -144,7 +151,12 @@ public struct GradleFrameworkProducer: Sendable {
         }
 
         // Validate materialized output even when Gradle exited 0 (catches silently skipped targets).
-        let detected = try verifyMaterializedFramework(at: frameworkURL, name: config.name, expected: config.linkage)
+        let detected = try verifyMaterializedFramework(
+            at: frameworkURL,
+            name: config.name,
+            architecture: destination.architecture,
+            expected: config.linkage
+        )
         let resourcesURL = try validateComposeResources(config.composeResourcesPath, relativeTo: projectRoot)
         return StagedFramework(
             name: config.name,
@@ -158,6 +170,7 @@ public struct GradleFrameworkProducer: Sendable {
     private func verifyMaterializedFramework(
         at frameworkURL: URL,
         name: String,
+        architecture: String,
         expected: PackSchemaBase.FrameworkLinkageMode?
     ) throws -> DetectedFrameworkLinkage {
         let fm = FileManager.default
@@ -167,7 +180,11 @@ public struct GradleFrameworkProducer: Sendable {
                 "Gradle may have skipped the target on this host."
             )
         }
-        let detected = try BundleAssembler.detectFrameworkLinkage(at: frameworkURL, name: name)
+        let detected = try BundleAssembler.detectFrameworkLinkage(
+            at: frameworkURL,
+            name: name,
+            architecture: architecture
+        )
         if let expected {
             switch (expected, detected) {
             case (.static, .dynamic):

@@ -249,6 +249,20 @@ import Yams
     fat.replaceSubrange(64..<72, with: Data("!<arch>\n".utf8))
     try fat.write(to: fwURL.appendingPathComponent("UniversalStatic"))
 
-    let detected = try BundleAssembler.detectFrameworkLinkage(at: fwURL, name: "UniversalStatic")
+    let detected = try BundleAssembler.detectFrameworkLinkage(at: fwURL, name: "UniversalStatic", architecture: "arm64")
     #expect(detected == .static)
+
+    // Requesting an absent x86_64 slice must fail rather than falling back to arm64.
+    #expect(throws: Error.self) {
+        _ = try BundleAssembler.detectFrameworkLinkage(at: fwURL, name: "UniversalStatic", architecture: "x86_64")
+    }
+
+    // A truncated FAT table claiming 3 slices in an 80-byte file must throw cleanly, never crash.
+    var truncated = Data(count: 40)
+    truncated[0] = 0xCA; truncated[1] = 0xFE; truncated[2] = 0xBA; truncated[3] = 0xBE
+    truncated[7] = 0x03 // claims 3 * 20 = 60 bytes of table > 32 bytes remaining
+    try truncated.write(to: fwURL.appendingPathComponent("Truncated"))
+    #expect(throws: Error.self) {
+        _ = try BundleAssembler.detectFrameworkLinkage(at: fwURL, name: "Truncated", architecture: "arm64")
+    }
 }

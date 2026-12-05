@@ -111,17 +111,32 @@ public struct BundleAssembler: Sendable {
 
     /// Inspects a framework binary's magic and Mach-O/FAT slice headers to distinguish
     /// static archives (including universal FAT archives) from dynamic MH_DYLIB Mach-O binaries.
-    public static func detectFrameworkLinkage(at frameworkURL: URL, name: String) throws -> DetectedFrameworkLinkage {
+    public static func detectFrameworkLinkage(
+        at frameworkURL: URL,
+        name: String,
+        architecture: String = "arm64"
+    ) throws -> DetectedFrameworkLinkage {
         let binaryURL = frameworkURL.appendingPathComponent(name)
         guard FileManager.default.fileExists(atPath: binaryURL.path) else {
             throw StringError("Required framework binary is missing at '\(binaryURL.path)'.")
         }
+        let attrs = try FileManager.default.attributesOfItem(atPath: binaryURL.path)
+        let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         let handle = try FileHandle(forReadingFrom: binaryURL)
         defer { try? handle.close() }
         guard let header = try handle.read(upToCount: 32), header.count >= 8 else {
             throw StringError("Framework binary '\(binaryURL.path)' is empty or truncated.")
         }
-        let sliceOffset = try resolveFatSliceOffsetIfNeeded(header: header, handle: handle, path: binaryURL.path)
+        let sliceOffset = try resolveFatSliceOffsetIfNeeded(
+            header: header,
+            handle: handle,
+            fileSize: fileSize,
+            architecture: architecture,
+            path: binaryURL.path
+        )
+        guard sliceOffset + 8 <= fileSize else {
+            throw StringError("Framework binary '\(binaryURL.path)' slice offset exceeds file size.")
+        }
         try handle.seek(toOffset: sliceOffset)
         guard let sliceHeader = try handle.read(upToCount: 32), sliceHeader.count >= 8 else {
             throw StringError("Framework binary '\(binaryURL.path)' has a truncated slice header.")
@@ -132,6 +147,8 @@ public struct BundleAssembler: Sendable {
     private static func resolveFatSliceOffsetIfNeeded(
         header: Data,
         handle: FileHandle,
+        fileSize: UInt64,
+        architecture: String,
         path: String
     ) throws -> UInt64 {
         let beMagic = readUInt32BE(header, at: 0)
@@ -140,31 +157,36 @@ public struct BundleAssembler: Sendable {
         }
         let isFat64 = beMagic == 0xCAFEBABF
         let nfat = readUInt32BE(header, at: 4)
-        guard nfat > 0 else {
-            throw StringError("Universal framework binary '\(path)' contains zero slices.")
+        guard nfat > 0 && nfat <= 32 else {
+            throw StringError("Universal framework binary '\(path)' has invalid slice count \(nfat).")
         }
         let entrySize = isFat64 ? 32 : 20
-        try handle.seek(toOffset: 8)
-        guard let table = try handle.read(upToCount: Int(nfat) * entrySize),
-              table.count >= entrySize else {
-            throw StringError("Universal framework binary '\(path)' has a truncated FAT header.")
+        let tableBytes = Int(nfat) * entrySize
+        guard UInt64(8 + tableBytes) <= fileSize else {
+            throw StringError("Universal framework binary '\(path)' has a truncated FAT architecture table.")
         }
-        let arm64CPUType: UInt32 = 0x0100000C
-        var fallbackOffset: UInt64?
+        try handle.seek(toOffset: 8)
+        guard let table = try handle.read(upToCount: tableBytes), table.count == tableBytes else {
+            throw StringError("Universal framework binary '\(path)' could not read full FAT header.")
+        }
+        let wantCPU: UInt32 = architecture == "x86_64" ? 0x01000007 : 0x0100000C
         for idx in 0..<Int(nfat) {
             let base = idx * entrySize
             let cpuType = readUInt32BE(table, at: base)
             let offset: UInt64 = isFat64
                 ? readUInt64BE(table, at: base + 8)
                 : UInt64(readUInt32BE(table, at: base + 8))
-            if cpuType == arm64CPUType {
+            let size: UInt64 = isFat64
+                ? readUInt64BE(table, at: base + 16)
+                : UInt64(readUInt32BE(table, at: base + 12))
+            if cpuType == wantCPU {
+                guard offset <= fileSize && size <= fileSize - offset else {
+                    throw StringError("Universal framework binary '\(path)' has out-of-bounds '\(architecture)' slice.")
+                }
                 return offset
             }
-            if fallbackOffset == nil {
-                fallbackOffset = offset
-            }
         }
-        return fallbackOffset ?? 0
+        throw StringError("Universal framework binary '\(path)' does not contain a '\(architecture)' slice.")
     }
 
     private static func classifySliceHeader(_ sliceHeader: Data, path: String) throws -> DetectedFrameworkLinkage {
@@ -284,7 +306,7 @@ public struct BundleAssembler: Sendable {
         let destFW = frameworksDir.appendingPathComponent("\(fw.name).framework", isDirectory: true)
         try? fm.removeItem(at: destFW)
         try fm.copyItem(at: fw.frameworkURL, to: destFW)
-        try Self.verifyNoEscapingSymlinks(inside: destFW, allowedRoot: destFW)
+        try Self.verifyNoEscapingSymlinks(inside: destFW, allowedRoot: appURL)
 
         let plistURL = destFW.appendingPathComponent("Info.plist")
         var info: [String: Any] = [:]
