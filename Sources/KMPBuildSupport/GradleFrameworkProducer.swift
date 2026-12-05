@@ -70,10 +70,18 @@ public struct GradleFrameworkProducer: Sendable {
         destination: AppleBuildDestination,
         workingDirectory: URL
     ) throws -> StagedFramework {
-        guard let rawPath = config.frameworkPath, !rawPath.isEmpty else {
-            throw StringError("Prebuilt framework '\(config.name)' requires frameworkPath.")
+        let frameworkURL: URL
+        if let path = config.xcframeworkPath {
+            frameworkURL = try XCFrameworkSlice.resolve(
+                in: resolvePath(path, relativeTo: workingDirectory),
+                name: config.name,
+                destination: destination
+            )
+        } else if let path = config.frameworkPath, !path.isEmpty {
+            frameworkURL = resolvePath(path, relativeTo: workingDirectory)
+        } else {
+            throw StringError("Missing prebuilt framework path for '\(config.name)'.")
         }
-        let frameworkURL = resolvePath(rawPath, relativeTo: workingDirectory)
         let detected = try verifyMaterializedFramework(
             at: frameworkURL,
             name: config.name,

@@ -111,6 +111,7 @@ public struct BundleAssembler: Sendable {
         public let hostInfoPlistURL: URL?
         public let hostSourcePaths: [String]
         public let frameworks: [StagedFramework]
+        public let assetInfoURL: URL?
         public let resources: [BundleResourceCopy]
         public let marketingVersion: String
         public let buildVersion: String
@@ -126,6 +127,7 @@ public struct BundleAssembler: Sendable {
             hostSourcePaths: [String] = [],
             frameworks: [StagedFramework] = [],
             resources: [BundleResourceCopy] = [],
+            assetInfoURL: URL? = nil,
             marketingVersion: String = "1.0.0",
             buildVersion: String = "1",
             outputParentDir: URL
@@ -138,6 +140,7 @@ public struct BundleAssembler: Sendable {
             self.hostInfoPlistURL = hostInfoPlistURL
             self.hostSourcePaths = hostSourcePaths
             self.frameworks = frameworks
+            self.assetInfoURL = assetInfoURL
             self.resources = resources
             self.marketingVersion = marketingVersion
             self.buildVersion = buildVersion
@@ -379,7 +382,8 @@ public struct BundleAssembler: Sendable {
         }
         let cleaned = try Self.validateRelativeDestination(item.relativeDestination)
         let folded = cleaned.lowercased()
-        guard seen.insert(folded).inserted else {
+        guard !seen.contains(where: { folded.hasPrefix($0 + "/") || $0.hasPrefix(folded + "/") }),
+              seen.insert(folded).inserted else {
             throw StringError("Resource destination collision or reserved path at '\(cleaned)'.")
         }
 
@@ -465,6 +469,14 @@ public struct BundleAssembler: Sendable {
 
         if info["UILaunchScreen"] == nil, info["UILaunchStoryboardName"] == nil {
             info["UILaunchScreen"] = [String: Any]()
+        }
+
+        if let url = request.assetInfoURL {
+            let data = try Data(contentsOf: url)
+            guard let partial = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                throw StringError("Expected an actool partial plist dictionary.")
+            }
+            info.merge(partial) { _, compiled in compiled }
         }
 
         // Enforce destination invariants after merging host plist.

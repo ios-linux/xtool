@@ -25,6 +25,9 @@ public struct PackSchemaBase: Codable, Sendable {
         public var moduleName: String?
         public var executableName: String?
         public var sources: [String]?
+        public var assetCatalogs: [String]?
+        public var appIcon: String?
+        public var storyboards: [String]?
         public var processedResourcesDirectory: String?
         public var bridgingHeader: String?
         public var infoPath: String?
@@ -45,6 +48,9 @@ public struct PackSchemaBase: Codable, Sendable {
             moduleName: String? = nil,
             executableName: String? = nil,
             sources: [String]? = nil,
+            assetCatalogs: [String]? = nil,
+            appIcon: String? = nil,
+            storyboards: [String]? = nil,
             processedResourcesDirectory: String? = nil,
             bridgingHeader: String? = nil,
             infoPath: String? = nil,
@@ -64,6 +70,9 @@ public struct PackSchemaBase: Codable, Sendable {
             self.moduleName = moduleName
             self.executableName = executableName
             self.sources = sources
+            self.assetCatalogs = assetCatalogs
+            self.appIcon = appIcon
+            self.storyboards = storyboards
             self.processedResourcesDirectory = processedResourcesDirectory
             self.bridgingHeader = bridgingHeader
             self.infoPath = infoPath
@@ -88,6 +97,7 @@ public struct PackSchemaBase: Codable, Sendable {
         public var name: String
         public var bundleID: String?
         public var linkage: FrameworkLinkageMode?
+        public var xcframeworkPath: String?
         public var frameworkPath: String?
         public var gradleTask: String?
         public var gradleArgs: [String]?
@@ -102,6 +112,7 @@ public struct PackSchemaBase: Codable, Sendable {
             name: String,
             bundleID: String? = nil,
             linkage: FrameworkLinkageMode? = nil,
+            xcframeworkPath: String? = nil,
             frameworkPath: String? = nil,
             gradleTask: String? = nil,
             gradleArgs: [String]? = nil,
@@ -115,6 +126,7 @@ public struct PackSchemaBase: Codable, Sendable {
             self.name = name
             self.bundleID = bundleID
             self.linkage = linkage
+            self.xcframeworkPath = xcframeworkPath
             self.frameworkPath = frameworkPath
             self.gradleTask = gradleTask
             self.gradleArgs = gradleArgs
@@ -238,24 +250,35 @@ public struct PackSchema: Sendable {
             throw StringError("xtool.yml (v2): 'host.sources' must include at least one Swift source file.")
         }
 
+        try validateFrameworks(base.frameworks ?? [])
+        for mapping in base.resourceMappings ?? [] {
+            _ = try BundleAssembler.validateRelativeDestination(mapping.destination)
+        }
+    }
+
+    private static func validateFrameworkPath(_ fw: FrameworkConfig) throws {
+        if let path = fw.xcframeworkPath {
+            guard fw.producer == .prebuilt, fw.frameworkPath == nil, path.hasSuffix(".xcframework") else {
+                throw StringError("xcframeworkPath requires a prebuilt .xcframework and excludes frameworkPath.")
+            }
+        } else if fw.producer == .prebuilt && (fw.frameworkPath ?? "").isEmpty {
+            throw StringError("Prebuilt framework requires frameworkPath or xcframeworkPath.")
+        }
+    }
+
+    private static func validateFrameworks(_ frameworks: [FrameworkConfig]) throws {
         var seenFrameworks: Set<String> = []
-        for fw in base.frameworks ?? [] {
+        for fw in frameworks {
             guard isSafeSingleComponent(fw.name) else {
                 throw StringError("xtool.yml (v2): framework 'name' must be a single non-empty path component.")
             }
             guard seenFrameworks.insert(fw.name.lowercased()).inserted else {
                 throw StringError("xtool.yml (v2): duplicate framework entry '\(fw.name)'.")
             }
-            if fw.producer == .prebuilt && (fw.frameworkPath ?? "").isEmpty {
-                throw StringError("xtool.yml (v2): prebuilt framework '\(fw.name)' requires 'frameworkPath'.")
-            }
+            try validateFrameworkPath(fw)
             if fw.producer == .gradle && (fw.module ?? "").isEmpty && (fw.gradleTask ?? "").isEmpty {
                 throw StringError("xtool.yml (v2): gradle framework '\(fw.name)' requires 'module' or 'gradleTask'.")
             }
-        }
-
-        for mapping in base.resourceMappings ?? [] {
-            _ = try BundleAssembler.validateRelativeDestination(mapping.destination)
         }
     }
 

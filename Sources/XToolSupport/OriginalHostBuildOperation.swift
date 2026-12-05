@@ -94,6 +94,8 @@ struct OriginalHostBuildOperation: Sendable {
             outputExecutableURL: compiledExecutable
         ))
 
+        let resources = try await NativeResourceCompiler(destination: destination, module: moduleName)
+            .compile(host, workingDir: workingDir, temporaryDir: buildTmp.url)
         let resourceCopies = try buildResourceCopies(
             stagedFrameworks: stagedFrameworks,
             schema: schema,
@@ -112,7 +114,8 @@ struct OriginalHostBuildOperation: Sendable {
             hostInfoPlistURL: hostInfoPlist,
             hostSourcePaths: (swiftSources + objcSources).map(\.path),
             frameworks: stagedFrameworks,
-            resources: resourceCopies,
+            resources: resourceCopies + resources.copies,
+            assetInfoURL: resources.partialInfo,
             marketingVersion: host.marketingVersion ?? "1.0.0",
             buildVersion: host.buildVersion ?? "1",
             outputParentDir: workingDir.appendingPathComponent("xtool", isDirectory: true)
