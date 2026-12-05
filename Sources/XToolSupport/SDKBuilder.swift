@@ -90,7 +90,6 @@ struct SDKBuilder {
         """
     }
 
-    // swiftlint:disable:next function_body_length
     func buildSDK() async throws {
         let sdkVersion = Self.currentSDKVersion
 
@@ -431,7 +430,7 @@ struct SDKBuilder {
 
     private static let expectedXcodeChildren = ["Info.plist", "version.plist", "Developer"]
 
-    // swiftlint:disable:next cyclomatic_complexity
+    // swiftlint:disable:next cyclomatic_complexity function_body_length
     func installDeveloper(in output: URL) async throws -> SDKDefinition {
         let dev = output.appendingPathComponent("Developer")
 
