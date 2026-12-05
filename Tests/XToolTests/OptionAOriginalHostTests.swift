@@ -240,12 +240,13 @@ import Yams
 
     let fwURL = tmp.appendingPathComponent("UniversalStatic.framework", isDirectory: true)
     try fm.createDirectory(at: fwURL, withIntermediateDirectories: true)
-    // FAT_MAGIC (0xCAFEBABE), 1 slice (arm64 = 0x0100000C) at offset 64 containing "!<arch>\n".
+    // FAT_MAGIC (0xCAFEBABE), 1 slice (arm64 = 0x0100000C) at offset 64, size 16 containing "!<arch>\n".
     var fat = Data(count: 80)
     fat[0] = 0xCA; fat[1] = 0xFE; fat[2] = 0xBA; fat[3] = 0xBE
     fat[7] = 0x01 // nfat_arch = 1
     fat[8] = 0x01; fat[11] = 0x0C // CPU_TYPE_ARM64
     fat[19] = 64 // offset = 64
+    fat[23] = 16 // size = 16
     fat.replaceSubrange(64..<72, with: Data("!<arch>\n".utf8))
     try fat.write(to: fwURL.appendingPathComponent("UniversalStatic"))
 

@@ -127,33 +127,34 @@ public struct BundleAssembler: Sendable {
         guard let header = try handle.read(upToCount: 32), header.count >= 8 else {
             throw StringError("Framework binary '\(binaryURL.path)' is empty or truncated.")
         }
-        let sliceOffset = try resolveFatSliceOffsetIfNeeded(
+        let (sliceOffset, sliceSize) = try resolveFatSliceBoundsIfNeeded(
             header: header,
             handle: handle,
             fileSize: fileSize,
             architecture: architecture,
             path: binaryURL.path
         )
-        guard sliceOffset + 8 <= fileSize else {
-            throw StringError("Framework binary '\(binaryURL.path)' slice offset exceeds file size.")
+        guard sliceSize >= 8 && sliceOffset <= fileSize && sliceSize <= fileSize - sliceOffset else {
+            throw StringError("Framework binary '\(binaryURL.path)' slice bounds exceed file size or are too small.")
         }
         try handle.seek(toOffset: sliceOffset)
-        guard let sliceHeader = try handle.read(upToCount: 32), sliceHeader.count >= 8 else {
+        let readLen = Int(min(UInt64(32), sliceSize))
+        guard let sliceHeader = try handle.read(upToCount: readLen), sliceHeader.count == readLen else {
             throw StringError("Framework binary '\(binaryURL.path)' has a truncated slice header.")
         }
         return try classifySliceHeader(sliceHeader, path: binaryURL.path)
     }
 
-    private static func resolveFatSliceOffsetIfNeeded(
+    private static func resolveFatSliceBoundsIfNeeded(
         header: Data,
         handle: FileHandle,
         fileSize: UInt64,
         architecture: String,
         path: String
-    ) throws -> UInt64 {
+    ) throws -> (offset: UInt64, size: UInt64) {
         let beMagic = readUInt32BE(header, at: 0)
         guard beMagic == 0xCAFEBABE || beMagic == 0xCAFEBABF else {
-            return 0
+            return (0, fileSize)
         }
         let isFat64 = beMagic == 0xCAFEBABF
         let nfat = readUInt32BE(header, at: 4)
@@ -180,10 +181,10 @@ public struct BundleAssembler: Sendable {
                 ? readUInt64BE(table, at: base + 16)
                 : UInt64(readUInt32BE(table, at: base + 12))
             if cpuType == wantCPU {
-                guard offset <= fileSize && size <= fileSize - offset else {
+                guard size >= 8 && offset <= fileSize && size <= fileSize - offset else {
                     throw StringError("Universal framework binary '\(path)' has out-of-bounds '\(architecture)' slice.")
                 }
-                return offset
+                return (offset, size)
             }
         }
         throw StringError("Universal framework binary '\(path)' does not contain a '\(architecture)' slice.")
