@@ -15,6 +15,35 @@ private func slice(_ id: String, platform: String = "ios", variant: String? = ni
     return result
 }
 
+private func makeThinDylib(cpuType: UInt32 = 0x0100000C, platform: UInt32 = 2) -> Data {
+    var data = Data()
+    func appendLE(_ value: UInt32) {
+        data.append(contentsOf: [
+            UInt8(value & 0xFF),
+            UInt8((value >> 8) & 0xFF),
+            UInt8((value >> 16) & 0xFF),
+            UInt8((value >> 24) & 0xFF),
+        ])
+    }
+    // 64-bit little-endian Mach-O header (32 bytes): 1 load command of 24 bytes (LC_BUILD_VERSION)
+    appendLE(0xFEEDFACF) // MH_MAGIC_64 (bytes: cf fa ed fe)
+    appendLE(cpuType)
+    appendLE(0) // cpusubtype
+    appendLE(6) // MH_DYLIB
+    appendLE(1) // ncmds
+    appendLE(24) // sizeofcmds
+    appendLE(0) // flags
+    appendLE(0) // reserved
+    // LC_BUILD_VERSION (24 bytes)
+    appendLE(0x32) // cmd = LC_BUILD_VERSION
+    appendLE(24) // cmdsize
+    appendLE(platform) // 2 = iOS, 7 = iOS Simulator
+    appendLE(0x00100000) // minos 16.0
+    appendLE(0x00100000) // sdk 16.0
+    appendLE(0) // ntools
+    return data
+}
+
 @Test func selectOnlyTheExactXCFrameworkDestination() throws {
     let directory = try TemporaryDirectory(name: "Kit.xcframework")
     let root = directory.url
@@ -105,7 +134,7 @@ private func slice(_ id: String, platform: String = "ios", variant: String? = ni
     let result = try await compiler.compile(host, workingDir: root, temporaryDir: root)
     let (app, receipt) = try BundleAssembler().assemble(.init(
         product: "Demo", bundleID: "example.Demo", destination: destination,
-        executableURL: ibTool, resources: result.copies, assetInfoURL: result.partialInfo, outputParentDir: root
+        executableURL: ibTool, resources: result.copies, assetInfoData: result.partialInfoData, outputParentDir: root
     ))
     #expect(receipt.stagedResourceCount == 3)
     for path in ["Assets.car", "Primary.png", "Base.lproj/Launch.storyboardc/Scene.nib"] {
@@ -114,6 +143,9 @@ private func slice(_ id: String, platform: String = "ios", variant: String? = ni
     let data = try Data(contentsOf: app.appendingPathComponent("Info.plist"))
     let info = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
     #expect(info["CFBundleIconName"] as? String == "Primary")
+    let symlinkPlist = root.appendingPathComponent("partial-link.plist")
+    try fm.createSymbolicLink(at: symlinkPlist, withDestinationURL: app.appendingPathComponent("Info.plist"))
+    #expect(throws: Error.self) { try ResourceOutput.readRegularFile(symlinkPlist) }
 }
 
 @Test(arguments: [DetectedFrameworkLinkage.static, .dynamic])
@@ -126,8 +158,7 @@ func selectedFrameworkUsesDetectedLinkage(_ linkage: DetectedFrameworkLinkage) a
     try FileManager.default.createDirectory(at: headers, withIntermediateDirectories: true)
     try Data("// Kit".utf8).write(to: headers.appendingPathComponent("Kit.h"))
     let binary = framework.appendingPathComponent("Kit")
-    var dylib = Data([0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1, 0, 0, 0, 0, 6])
-    dylib.append(Data(count: 19))
+    let dylib = makeThinDylib(cpuType: 0x0100000C, platform: 2)
     try (linkage == .dynamic ? dylib : Data("!<arch>\n".utf8)).write(to: binary)
     let manifest = ["AvailableLibraries": [slice("device", arch: ["arm64"])]]
     let data = try PropertyListSerialization.data(fromPropertyList: manifest, format: .xml, options: 0)
@@ -148,4 +179,41 @@ func selectedFrameworkUsesDetectedLinkage(_ linkage: DetectedFrameworkLinkage) a
     let embedded = linkage == .dynamic
     #expect(receipt.frameworks.first?.embedded == embedded)
     #expect(FileManager.default.fileExists(atPath: app.appendingPathComponent("Frameworks/Kit.framework/Kit").path) == embedded)
+}
+
+@Test func rejectsMislabeledThinXCFrameworkSlice() async throws {
+    let directory = try TemporaryDirectory(name: "mislabeled")
+    let root = directory.url
+    let xcframework = root.appendingPathComponent("Kit.xcframework")
+    let framework = xcframework.appendingPathComponent("device/Kit.framework")
+    let headers = framework.appendingPathComponent("Headers")
+    try FileManager.default.createDirectory(at: headers, withIntermediateDirectories: true)
+    try Data("// Kit".utf8).write(to: headers.appendingPathComponent("Kit.h"))
+    let binary = framework.appendingPathComponent("Kit")
+    let manifest = ["AvailableLibraries": [slice("device", arch: ["arm64"])]]
+    try PropertyListSerialization.data(fromPropertyList: manifest, format: .xml, options: 0)
+        .write(to: xcframework.appendingPathComponent("Info.plist"))
+    let deviceDest = try AppleBuildDestination.resolve(triple: "arm64-apple-ios", minimumOS: "16.0")
+    // Wrong CPU architecture (x86_64 binary inside arm64 slice)
+    try makeThinDylib(cpuType: 0x01000007, platform: 2).write(to: binary)
+    await #expect(throws: Error.self) {
+        _ = try await GradleFrameworkProducer().produce(
+            config: .init(producer: .prebuilt, name: "Kit", xcframeworkPath: "Kit.xcframework"),
+            bundleID: "example.Demo.Kit",
+            destination: deviceDest,
+            configuration: .debug,
+            workingDirectory: root
+        )
+    }
+    // Wrong platform (iOS Simulator LC_BUILD_VERSION=7 inside iPhoneOS device slice)
+    try makeThinDylib(cpuType: 0x0100000C, platform: 7).write(to: binary)
+    await #expect(throws: Error.self) {
+        _ = try await GradleFrameworkProducer().produce(
+            config: .init(producer: .prebuilt, name: "Kit", xcframeworkPath: "Kit.xcframework"),
+            bundleID: "example.Demo.Kit",
+            destination: deviceDest,
+            configuration: .debug,
+            workingDirectory: root
+        )
+    }
 }

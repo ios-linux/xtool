@@ -94,8 +94,37 @@ struct OriginalHostBuildOperation: Sendable {
             outputExecutableURL: compiledExecutable
         ))
 
+        return try await assembleAndSign(
+            product: product,
+            executableName: executableName,
+            moduleName: moduleName,
+            appBundleID: appBundleID,
+            destination: destination,
+            compiledExecutable: compiledExecutable,
+            host: host,
+            hostSourcePaths: (swiftSources + objcSources).map(\.path),
+            stagedFrameworks: stagedFrameworks,
+            workingDir: workingDir,
+            temporaryDir: buildTmp.url
+        )
+    }
+
+    // swiftlint:disable:next function_parameter_count
+    private func assembleAndSign(
+        product: String,
+        executableName: String,
+        moduleName: String,
+        appBundleID: String,
+        destination: AppleBuildDestination,
+        compiledExecutable: URL,
+        host: PackSchema.OriginalHost,
+        hostSourcePaths: [String],
+        stagedFrameworks: [StagedFramework],
+        workingDir: URL,
+        temporaryDir: URL
+    ) async throws -> URL {
         let resources = try await NativeResourceCompiler(destination: destination, module: moduleName)
-            .compile(host, workingDir: workingDir, temporaryDir: buildTmp.url)
+            .compile(host, workingDir: workingDir, temporaryDir: temporaryDir)
         let resourceCopies = try buildResourceCopies(
             stagedFrameworks: stagedFrameworks,
             schema: schema,
@@ -112,10 +141,10 @@ struct OriginalHostBuildOperation: Sendable {
             destination: destination,
             executableURL: compiledExecutable,
             hostInfoPlistURL: hostInfoPlist,
-            hostSourcePaths: (swiftSources + objcSources).map(\.path),
+            hostSourcePaths: hostSourcePaths,
             frameworks: stagedFrameworks,
             resources: resourceCopies + resources.copies,
-            assetInfoURL: resources.partialInfo,
+            assetInfoData: resources.partialInfoData,
             marketingVersion: host.marketingVersion ?? "1.0.0",
             buildVersion: host.buildVersion ?? "1",
             outputParentDir: workingDir.appendingPathComponent("xtool", isDirectory: true)

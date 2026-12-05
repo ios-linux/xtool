@@ -22,6 +22,25 @@ package enum ResourceOutput {
         }
     }
 
+    package static func readRegularFile(_ url: URL) throws -> Data {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            throw StringError("Cannot open required regular file at \(url.path).")
+        }
+        var entry = stat()
+        guard fstat(fd, &entry) == 0,
+              entry.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              entry.st_size > 0 else {
+            close(fd)
+            throw StringError("Expected a nonempty regular file at \(url.path).")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard let data = try handle.readToEnd(), !data.isEmpty else {
+            throw StringError("Failed to read regular file at \(url.path).")
+        }
+        return data
+    }
+
     package static func requireDirectory(_ url: URL) throws {
         guard try metadata(url).st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
             throw StringError("Expected a directory at \(url.path).")

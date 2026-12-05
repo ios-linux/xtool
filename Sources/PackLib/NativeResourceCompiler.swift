@@ -5,7 +5,7 @@ import XUtils
 package struct NativeResourceCompiler {
     package struct Output {
         package var copies: [BundleResourceCopy] = []
-        package var partialInfo: URL?
+        package var partialInfoData: Data?
     }
 
     package let destination: AppleBuildDestination
@@ -66,7 +66,7 @@ package struct NativeResourceCompiler {
         let iconArgs = icon.map { ["--app-icon", $0] } ?? []
         try await run(.assets, args + iconArgs + catalogs.map(\.path))
         try ResourceOutput.requireDirectory(work)
-        try ResourceOutput.requireFile(partial)
+        let partialData = try ResourceOutput.readRegularFile(partial)
         try ResourceOutput.requireDirectory(products)
         try ResourceOutput.requireFile(products.appendingPathComponent("Assets.car"))
         let copies = try ResourceOutput.children(products).map { url in
@@ -76,7 +76,7 @@ package struct NativeResourceCompiler {
             try ResourceOutput.requireFile(url)
             return BundleResourceCopy(source: url, relativeDestination: url.lastPathComponent)
         }
-        return Output(copies: copies, partialInfo: partial)
+        return Output(copies: copies, partialInfoData: partialData)
     }
 
     private func compileStoryboard(_ source: URL, in parent: URL) async throws -> BundleResourceCopy {

@@ -85,7 +85,7 @@ public struct GradleFrameworkProducer: Sendable {
         let detected = try verifyMaterializedFramework(
             at: frameworkURL,
             name: config.name,
-            architecture: destination.architecture,
+            destination: destination,
             expected: config.linkage
         )
         let resourcesURL = try validateComposeResources(config.composeResourcesPath, relativeTo: workingDirectory)
@@ -162,7 +162,7 @@ public struct GradleFrameworkProducer: Sendable {
         let detected = try verifyMaterializedFramework(
             at: frameworkURL,
             name: config.name,
-            architecture: destination.architecture,
+            destination: destination,
             expected: config.linkage
         )
         let resourcesURL = try validateComposeResources(config.composeResourcesPath, relativeTo: projectRoot)
@@ -178,7 +178,7 @@ public struct GradleFrameworkProducer: Sendable {
     private func verifyMaterializedFramework(
         at frameworkURL: URL,
         name: String,
-        architecture: String,
+        destination: AppleBuildDestination,
         expected: PackSchemaBase.FrameworkLinkageMode?
     ) throws -> DetectedFrameworkLinkage {
         let fm = FileManager.default
@@ -191,7 +191,8 @@ public struct GradleFrameworkProducer: Sendable {
         let detected = try BundleAssembler.detectFrameworkLinkage(
             at: frameworkURL,
             name: name,
-            architecture: architecture
+            architecture: destination.architecture,
+            expectedIsSimulator: destination.isSimulator
         )
         if let expected {
             switch (expected, detected) {

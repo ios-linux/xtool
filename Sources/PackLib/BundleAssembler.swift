@@ -112,6 +112,7 @@ public struct BundleAssembler: Sendable {
         public let hostSourcePaths: [String]
         public let frameworks: [StagedFramework]
         public let assetInfoURL: URL?
+        public let assetInfoData: Data?
         public let resources: [BundleResourceCopy]
         public let marketingVersion: String
         public let buildVersion: String
@@ -128,6 +129,7 @@ public struct BundleAssembler: Sendable {
             frameworks: [StagedFramework] = [],
             resources: [BundleResourceCopy] = [],
             assetInfoURL: URL? = nil,
+            assetInfoData: Data? = nil,
             marketingVersion: String = "1.0.0",
             buildVersion: String = "1",
             outputParentDir: URL
@@ -141,6 +143,7 @@ public struct BundleAssembler: Sendable {
             self.hostSourcePaths = hostSourcePaths
             self.frameworks = frameworks
             self.assetInfoURL = assetInfoURL
+            self.assetInfoData = assetInfoData
             self.resources = resources
             self.marketingVersion = marketingVersion
             self.buildVersion = buildVersion
@@ -155,7 +158,8 @@ public struct BundleAssembler: Sendable {
     public static func detectFrameworkLinkage(
         at frameworkURL: URL,
         name: String,
-        architecture: String = "arm64"
+        architecture: String = "arm64",
+        expectedIsSimulator: Bool? = nil
     ) throws -> DetectedFrameworkLinkage {
         let binaryURL = frameworkURL.appendingPathComponent(name)
         guard FileManager.default.fileExists(atPath: binaryURL.path) else {
@@ -183,7 +187,18 @@ public struct BundleAssembler: Sendable {
         guard let sliceHeader = try handle.read(upToCount: readLen), sliceHeader.count == readLen else {
             throw StringError("Framework binary '\(binaryURL.path)' has a truncated slice header.")
         }
-        return try classifySliceHeader(sliceHeader, path: binaryURL.path)
+        let linkage = try classifySliceHeader(sliceHeader, architecture: architecture, path: binaryURL.path)
+        if linkage == .dynamic, let expectedIsSimulator {
+            try validateMachOPlatform(
+                sliceHeader: sliceHeader,
+                handle: handle,
+                sliceOffset: sliceOffset,
+                sliceSize: sliceSize,
+                expectedIsSimulator: expectedIsSimulator,
+                path: binaryURL.path
+            )
+        }
+        return linkage
     }
 
     private static func resolveFatSliceBoundsIfNeeded(
@@ -231,7 +246,11 @@ public struct BundleAssembler: Sendable {
         throw StringError("Universal framework binary '\(path)' does not contain a '\(architecture)' slice.")
     }
 
-    private static func classifySliceHeader(_ sliceHeader: Data, path: String) throws -> DetectedFrameworkLinkage {
+    private static func classifySliceHeader(
+        _ sliceHeader: Data,
+        architecture: String,
+        path: String
+    ) throws -> DetectedFrameworkLinkage {
         let archiveMagic = Data("!<arch>\n".utf8)
         let thinMagic = Data("!<thin>\n".utf8)
         if sliceHeader.starts(with: archiveMagic) || sliceHeader.starts(with: thinMagic) {
@@ -241,20 +260,68 @@ public struct BundleAssembler: Sendable {
             throw StringError("Framework Mach-O binary '\(path)' is shorter than a 64-bit Mach-O header.")
         }
         let magicBE = readUInt32BE(sliceHeader, at: 0)
-        let mhDylib: UInt32 = 6
-        let fileType: UInt32
-        if magicBE == 0xCFFAEDFE {
-            // 64-bit little-endian Mach-O: filetype is at byte offset 12 (little-endian).
-            fileType = readUInt32LE(sliceHeader, at: 12)
-        } else if magicBE == 0xFEEDFACF {
-            fileType = readUInt32BE(sliceHeader, at: 12)
-        } else {
+        let isLE = magicBE == 0xCFFAEDFE
+        guard isLE || magicBE == 0xFEEDFACF else {
             throw StringError("Framework binary '\(path)' has unrecognized binary magic.")
         }
+        let wantCPU: UInt32 = architecture == "x86_64" ? 0x01000007 : 0x0100000C
+        let cpuType = isLE ? readUInt32LE(sliceHeader, at: 4) : readUInt32BE(sliceHeader, at: 4)
+        guard cpuType == wantCPU else {
+            throw StringError("Framework Mach-O binary '\(path)' has cputype \(cpuType), expected '\(architecture)'.")
+        }
+        let mhDylib: UInt32 = 6
+        let fileType = isLE ? readUInt32LE(sliceHeader, at: 12) : readUInt32BE(sliceHeader, at: 12)
         guard fileType == mhDylib else {
             throw StringError("Framework Mach-O binary '\(path)' has filetype \(fileType), expected MH_DYLIB (\(mhDylib)).")
         }
         return .dynamic
+    }
+
+    private static func validateMachOPlatform(
+        sliceHeader: Data,
+        handle: FileHandle,
+        sliceOffset: UInt64,
+        sliceSize: UInt64,
+        expectedIsSimulator: Bool,
+        path: String
+    ) throws {
+        let isLE = readUInt32BE(sliceHeader, at: 0) == 0xCFFAEDFE
+        let ncmds = isLE ? readUInt32LE(sliceHeader, at: 16) : readUInt32BE(sliceHeader, at: 16)
+        let sizeofcmds = UInt64(isLE ? readUInt32LE(sliceHeader, at: 20) : readUInt32BE(sliceHeader, at: 20))
+        guard sizeofcmds <= 4 * 1024 * 1024, 32 + sizeofcmds <= sliceSize else {
+            throw StringError("Framework Mach-O binary '\(path)' has invalid load command bounds.")
+        }
+        try handle.seek(toOffset: sliceOffset + 32)
+        guard let cmdData = try handle.read(upToCount: Int(sizeofcmds)), cmdData.count == Int(sizeofcmds) else {
+            throw StringError("Framework Mach-O binary '\(path)' has truncated load commands.")
+        }
+        let wantPlatform: UInt32 = expectedIsSimulator ? 7 : 2
+        var offset = 0
+        for _ in 0..<ncmds {
+            guard offset + 8 <= cmdData.count else {
+                throw StringError("Framework Mach-O binary '\(path)' has truncated load command header.")
+            }
+            let cmd = isLE ? readUInt32LE(cmdData, at: offset) : readUInt32BE(cmdData, at: offset)
+            let cmdSize = Int(isLE ? readUInt32LE(cmdData, at: offset + 4) : readUInt32BE(cmdData, at: offset + 4))
+            guard cmdSize >= 8 && offset + cmdSize <= cmdData.count else {
+                throw StringError("Framework Mach-O binary '\(path)' has malformed load command size.")
+            }
+            if cmd == 0x32 && cmdSize >= 12 {
+                let platform = isLE ? readUInt32LE(cmdData, at: offset + 8) : readUInt32BE(cmdData, at: offset + 8)
+                guard platform == wantPlatform else {
+                    throw StringError("Framework Mach-O binary '\(path)' targets platform \(platform), expected \(wantPlatform).")
+                }
+                return
+            }
+            if cmd == 0x25 {
+                guard !expectedIsSimulator else {
+                    throw StringError("Framework Mach-O binary '\(path)' targets iPhoneOS, expected iOS Simulator.")
+                }
+                return
+            }
+            offset += cmdSize
+        }
+        throw StringError("Framework Mach-O binary '\(path)' lacks an iOS platform load command.")
     }
 
     private static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
@@ -471,8 +538,15 @@ public struct BundleAssembler: Sendable {
             info["UILaunchScreen"] = [String: Any]()
         }
 
-        if let url = request.assetInfoURL {
-            let data = try Data(contentsOf: url)
+        let assetPlistData: Data?
+        if let preloaded = request.assetInfoData {
+            assetPlistData = preloaded
+        } else if let url = request.assetInfoURL {
+            assetPlistData = try ResourceOutput.readRegularFile(url)
+        } else {
+            assetPlistData = nil
+        }
+        if let data = assetPlistData {
             guard let partial = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
                 throw StringError("Expected an actool partial plist dictionary.")
             }
