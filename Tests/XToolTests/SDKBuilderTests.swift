@@ -1,0 +1,208 @@
+import Dependencies
+import Foundation
+import Testing
+import XCLIUtils
+import XUtils
+@testable import XToolSupport
+
+struct SDKBuilderTests {
+    @Test(arguments: [false, true])
+    func slimImportAcceptsStagedIOSSdks(withAliases: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.addSDK("iPhoneOS", withAlias: withAliases)
+        try fixture.addSDK("iPhoneSimulator", withAlias: withAliases)
+
+        let definition = try await fixture.importDeveloper(mode: .buildSlim)
+
+        #expect(Set(definition.targetTriples.keys) == [
+            "arm64-apple-ios", "arm64-apple-ios-simulator", "x86_64-apple-ios-simulator",
+        ])
+        #expect(definition.targetTriples["arm64-apple-ios"]?.sdkRootPath == fixture.sdkPath("iPhoneOS"))
+        #expect(definition.targetTriples["arm64-apple-ios-simulator"]?.sdkRootPath == fixture.sdkPath("iPhoneSimulator"))
+        #expect(definition.targetTriples["x86_64-apple-ios-simulator"]?.sdkRootPath == fixture.sdkPath("iPhoneSimulator"))
+        #expect(!FileManager.default.fileExists(atPath: fixture.output.appending(path: fixture.macPlatformPath).path))
+
+        let frameworks = fixture.output.appending(path: "\(fixture.sdkPath("iPhoneOS"))/System/Library/Frameworks")
+        let link = frameworks.appending(path: "XCTest.framework")
+        let destination = try FileManager.default.destinationOfSymbolicLink(atPath: link.path)
+        #expect(destination == "../../../../../Library/Frameworks/XCTest.framework")
+    }
+
+    @Test(arguments: [SDKBuilder.Mode.buildSlim, .buildNormal])
+    func fullImportKeepsMacOSTriples(mode: SDKBuilder.Mode) async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        for platform in ["iPhoneOS", "iPhoneSimulator", "MacOSX"] {
+            try fixture.addSDK(platform, withAlias: true, withManifest: true)
+        }
+
+        let definition = try await fixture.importDeveloper(mode: mode)
+
+        #expect(Set(definition.targetTriples.keys) == [
+            "arm64-apple-ios", "arm64-apple-ios-simulator", "x86_64-apple-ios-simulator",
+            "arm64-apple-macosx", "x86_64-apple-macosx",
+        ])
+        for triple in ["arm64-apple-macosx", "x86_64-apple-macosx"] {
+            #expect(definition.targetTriples[triple]?.sdkRootPath == fixture.sdkPath("MacOSX"))
+        }
+        let manifest = fixture.output.appending(path: "\(fixture.macPlatformPath)/Info.plist")
+        let contents = try String(contentsOf: manifest, encoding: .utf8)
+        #expect(contents.contains("SWIFT_RESOURCE_DIR"))
+    }
+
+    @Test func normalImportRequiresMacOSSDK() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.addSDK("iPhoneOS", withAlias: true, withManifest: true)
+        try fixture.addSDK("iPhoneSimulator", withAlias: true, withManifest: true)
+
+        await #expect(throws: CocoaError.self) {
+            try await fixture.importDeveloper(mode: .buildNormal)
+        }
+    }
+
+    @Test(arguments: ["iPhoneOS", "iPhoneSimulator", "XcodeDefault.xctoolchain"])
+    func stagedImportRequiresBothIOSSdksAndToolchain(missing: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        for platform in ["iPhoneOS", "iPhoneSimulator"] {
+            try fixture.addSDK(platform)
+        }
+        let path = missing == "XcodeDefault.xctoolchain"
+            ? "Contents/Developer/Toolchains/\(missing)"
+            : "Contents/\(fixture.sdkPath(missing))"
+        try FileManager.default.removeItem(at: fixture.app.appending(path: path))
+
+        await #expect(throws: Console.Error.self) {
+            try await fixture.importDeveloper(mode: .buildSlim)
+        }
+    }
+
+    @Test(arguments: ["not JSON", #"{"CanonicalName":"iphoneos27.2"}"#])
+    func stagedImportRejectsInvalidSimulatorSettings(settings: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.addSDK("iPhoneOS")
+        try fixture.addSDK("iPhoneSimulator")
+        let manifest = fixture.app.appending(path: "Contents/\(fixture.sdkPath("iPhoneSimulator"))/SDKSettings.json")
+        try Data(settings.utf8).write(to: manifest)
+
+        await #expect(throws: Console.Error.self) {
+            try await fixture.importDeveloper(mode: .buildSlim)
+        }
+    }
+
+    @Test(arguments: ["iPhoneOS", "iPhoneSimulator"])
+    func stagedImportRejectsMalformedSettingsPlist(platform: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.addSDK("iPhoneOS")
+        try fixture.addSDK("iPhoneSimulator")
+        let plist = fixture.app.appending(path: "Contents/\(fixture.sdkPath(platform))/SDKSettings.plist")
+        try Data("not a valid plist".utf8).write(to: plist)
+
+        await #expect(throws: Console.Error.self) {
+            try await fixture.importDeveloper(mode: .buildSlim)
+        }
+    }
+
+    enum InvalidPayload: CaseIterable {
+        case missing, directory, emptyFile
+    }
+
+    @Test(arguments: ["iPhoneOS", "iPhoneSimulator"], InvalidPayload.allCases)
+    func stagedImportRejectsInvalidSDKPayload(platform: String, payload: InvalidPayload) async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.addSDK("iPhoneOS")
+        try fixture.addSDK("iPhoneSimulator")
+        let libSystem = fixture.app.appending(path: "Contents/\(fixture.sdkPath(platform))/usr/lib/libSystem.tbd")
+        try FileManager.default.removeItem(at: libSystem)
+        switch payload {
+        case .missing:
+            break
+        case .directory:
+            try FileManager.default.createDirectory(at: libSystem, withIntermediateDirectories: false)
+        case .emptyFile:
+            try Data().write(to: libSystem)
+        }
+
+        await #expect(throws: Console.Error.self) {
+            try await fixture.importDeveloper(mode: .buildSlim)
+        }
+    }
+
+    private struct Fixture {
+        let root: URL
+        var app: URL { root.appending(path: "Xcode.app") }
+        var output: URL { root.appending(path: "darwin.xtoolsdk") }
+        var macPlatformPath: String { "Developer/Platforms/MacOSX.platform" }
+
+        init() throws {
+            root = FileManager.default.temporaryDirectory.appending(path: "SDKBuilderTests-\(UUID().uuidString)")
+            let toolchain = "Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift"
+            try FileManager.default.createDirectory(
+                at: app.appending(path: "\(toolchain)/clang/include"),
+                withIntermediateDirectories: true
+            )
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+            for name in ["Info.plist", "version.plist"] {
+                try Data().write(to: app.appending(path: "Contents/\(name)"))
+            }
+        }
+
+        func remove() {
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        func sdkPath(_ platform: String) -> String {
+            "Developer/Platforms/\(platform).platform/Developer/SDKs/\(platform)27.2.sdk"
+        }
+
+        func addSDK(_ platform: String, withAlias: Bool = false, withManifest: Bool = false) throws {
+            let sdk = app.appending(path: "Contents/\(sdkPath(platform))")
+            try FileManager.default.createDirectory(
+                at: sdk.appending(path: "System/Library/Frameworks"),
+                withIntermediateDirectories: true
+            )
+            try FileManager.default.createDirectory(
+                at: sdk.appending(path: "usr/lib"),
+                withIntermediateDirectories: true
+            )
+            try Data("--- !tapi-tbd\n".utf8).write(to: sdk.appending(path: "usr/lib/libSystem.tbd"))
+            let canonical = "\(platform.lowercased())27.2"
+            let sdkSettings = #"{"CanonicalName":"\#(canonical)"}"#
+            try Data(sdkSettings.utf8).write(to: sdk.appending(path: "SDKSettings.json"))
+            let plistData = try PropertyListSerialization.data(
+                fromPropertyList: ["CanonicalName": canonical],
+                format: .xml,
+                options: 0
+            )
+            try plistData.write(to: sdk.appending(path: "SDKSettings.plist"))
+
+            let sdks = sdk.deletingLastPathComponent()
+            if withAlias {
+                try FileManager.default.createSymbolicLink(
+                    atPath: sdks.appending(path: "\(platform).sdk").path,
+                    withDestinationPath: sdk.lastPathComponent
+                )
+            }
+            if withManifest {
+                let manifest = sdks.deletingLastPathComponent().deletingLastPathComponent().appending(path: "Info.plist")
+                let plist = try PropertyListSerialization.data(fromPropertyList: [String: String](), format: .xml, options: 0)
+                try plist.write(to: manifest)
+            }
+        }
+
+        func importDeveloper(mode: SDKBuilder.Mode) async throws -> SDKDefinition {
+            let input = try SDKBuilder.Input(path: app.path)
+            let builder = SDKBuilder(input: input, output: output, arch: .x86_64, mode: mode)
+            return try await withDependencies {
+                $0.out.write = { _, _, _ in }
+            } operation: {
+                try await builder.installDeveloper(in: output)
+            }
+        }
+    }
+}
