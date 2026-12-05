@@ -107,21 +107,27 @@ struct SDKBuilderTests {
         }
     }
 
-    @Test(arguments: ["iPhoneOS", "iPhoneSimulator"])
-    func stagedImportRejectsEmptySDKPayload(platform: String) async throws {
+    enum InvalidPayload: CaseIterable {
+        case missing, directory, emptyFile
+    }
+
+    @Test(arguments: ["iPhoneOS", "iPhoneSimulator"], InvalidPayload.allCases)
+    func stagedImportRejectsInvalidSDKPayload(platform: String, payload: InvalidPayload) async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         try fixture.addSDK("iPhoneOS")
         try fixture.addSDK("iPhoneSimulator")
         let libSystem = fixture.app.appending(path: "Contents/\(fixture.sdkPath(platform))/usr/lib/libSystem.tbd")
         try FileManager.default.removeItem(at: libSystem)
-
-        await #expect(throws: Console.Error.self) {
-            try await fixture.importDeveloper(mode: .buildSlim)
+        switch payload {
+        case .missing:
+            break
+        case .directory:
+            try FileManager.default.createDirectory(at: libSystem, withIntermediateDirectories: false)
+        case .emptyFile:
+            try Data().write(to: libSystem)
         }
 
-        // A directory named libSystem.tbd must also be rejected.
-        try FileManager.default.createDirectory(at: libSystem, withIntermediateDirectories: false)
         await #expect(throws: Console.Error.self) {
             try await fixture.importDeveloper(mode: .buildSlim)
         }
