@@ -1,0 +1,460 @@
+import Foundation
+import XUtils
+
+/// Linkage classification verified from actual framework binary headers, never assumed.
+public enum DetectedFrameworkLinkage: String, Sendable, Codable, Equatable {
+    case `static`
+    case dynamic
+}
+
+/// Materialized framework input produced by Gradle or supplied as a prebuilt artifact.
+public struct StagedFramework: Sendable, Codable, Equatable {
+    public let name: String
+    public let frameworkURL: URL
+    public let bundleID: String
+    public let linkage: DetectedFrameworkLinkage
+    public let composeResourcesURL: URL?
+
+    public init(
+        name: String,
+        frameworkURL: URL,
+        bundleID: String,
+        linkage: DetectedFrameworkLinkage,
+        composeResourcesURL: URL? = nil
+    ) {
+        self.name = name
+        self.frameworkURL = frameworkURL
+        self.bundleID = bundleID
+        self.linkage = linkage
+        self.composeResourcesURL = composeResourcesURL
+    }
+}
+
+/// Resource copy specification validated against path traversal and collisions.
+public struct BundleResourceCopy: Sendable, Codable, Equatable {
+    public let source: URL
+    public let relativeDestination: String
+    public let optional: Bool
+
+    public init(source: URL, relativeDestination: String, optional: Bool = false) {
+        self.source = source
+        self.relativeDestination = relativeDestination
+        self.optional = optional
+    }
+}
+
+/// Sanitized, machine-readable build receipt (zero SDK material, zero secrets).
+public struct BuildReceipt: Sendable, Codable, Equatable {
+    public struct FrameworkEntry: Sendable, Codable, Equatable {
+        public let name: String
+        public let bundleID: String
+        public let linkage: DetectedFrameworkLinkage
+        public let embedded: Bool
+    }
+
+    public let schemaVersion: Int
+    public let product: String
+    public let bundleID: String
+    public let destination: AppleBuildDestination
+    public let hostSources: [String]
+    public let frameworks: [FrameworkEntry]
+    public let stagedResourceCount: Int
+    public let appBundlePath: String
+}
+
+/// Shared bundle assembly engine for Option A original-host iOS apps.
+public struct BundleAssembler: Sendable {
+    public struct Request: Sendable {
+        public let product: String
+        public let executableName: String
+        public let bundleID: String
+        public let destination: AppleBuildDestination
+        public let executableURL: URL
+        public let hostInfoPlistURL: URL?
+        public let hostSourcePaths: [String]
+        public let frameworks: [StagedFramework]
+        public let resources: [BundleResourceCopy]
+        public let marketingVersion: String
+        public let buildVersion: String
+        public let outputParentDir: URL
+
+        public init(
+            product: String,
+            executableName: String? = nil,
+            bundleID: String,
+            destination: AppleBuildDestination,
+            executableURL: URL,
+            hostInfoPlistURL: URL? = nil,
+            hostSourcePaths: [String] = [],
+            frameworks: [StagedFramework] = [],
+            resources: [BundleResourceCopy] = [],
+            marketingVersion: String = "1.0.0",
+            buildVersion: String = "1",
+            outputParentDir: URL
+        ) {
+            self.product = product
+            self.executableName = executableName ?? product
+            self.bundleID = bundleID
+            self.destination = destination
+            self.executableURL = executableURL
+            self.hostInfoPlistURL = hostInfoPlistURL
+            self.hostSourcePaths = hostSourcePaths
+            self.frameworks = frameworks
+            self.resources = resources
+            self.marketingVersion = marketingVersion
+            self.buildVersion = buildVersion
+            self.outputParentDir = outputParentDir
+        }
+    }
+
+    public init() {}
+
+    /// Inspects a framework binary's magic and Mach-O/FAT slice headers to distinguish
+    /// static archives (including universal FAT archives) from dynamic MH_DYLIB Mach-O binaries.
+    public static func detectFrameworkLinkage(
+        at frameworkURL: URL,
+        name: String,
+        architecture: String = "arm64"
+    ) throws -> DetectedFrameworkLinkage {
+        let binaryURL = frameworkURL.appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: binaryURL.path) else {
+            throw StringError("Required framework binary is missing at '\(binaryURL.path)'.")
+        }
+        let attrs = try FileManager.default.attributesOfItem(atPath: binaryURL.path)
+        let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let handle = try FileHandle(forReadingFrom: binaryURL)
+        defer { try? handle.close() }
+        guard let header = try handle.read(upToCount: 32), header.count >= 8 else {
+            throw StringError("Framework binary '\(binaryURL.path)' is empty or truncated.")
+        }
+        let (sliceOffset, sliceSize) = try resolveFatSliceBoundsIfNeeded(
+            header: header,
+            handle: handle,
+            fileSize: fileSize,
+            architecture: architecture,
+            path: binaryURL.path
+        )
+        guard sliceSize >= 8 && sliceOffset <= fileSize && sliceSize <= fileSize - sliceOffset else {
+            throw StringError("Framework binary '\(binaryURL.path)' slice bounds exceed file size or are too small.")
+        }
+        try handle.seek(toOffset: sliceOffset)
+        let readLen = Int(min(UInt64(32), sliceSize))
+        guard let sliceHeader = try handle.read(upToCount: readLen), sliceHeader.count == readLen else {
+            throw StringError("Framework binary '\(binaryURL.path)' has a truncated slice header.")
+        }
+        return try classifySliceHeader(sliceHeader, path: binaryURL.path)
+    }
+
+    private static func resolveFatSliceBoundsIfNeeded(
+        header: Data,
+        handle: FileHandle,
+        fileSize: UInt64,
+        architecture: String,
+        path: String
+    ) throws -> (offset: UInt64, size: UInt64) {
+        let beMagic = readUInt32BE(header, at: 0)
+        guard beMagic == 0xCAFEBABE || beMagic == 0xCAFEBABF else {
+            return (0, fileSize)
+        }
+        let isFat64 = beMagic == 0xCAFEBABF
+        let nfat = readUInt32BE(header, at: 4)
+        guard nfat > 0 && nfat <= 32 else {
+            throw StringError("Universal framework binary '\(path)' has invalid slice count \(nfat).")
+        }
+        let entrySize = isFat64 ? 32 : 20
+        let tableBytes = Int(nfat) * entrySize
+        guard UInt64(8 + tableBytes) <= fileSize else {
+            throw StringError("Universal framework binary '\(path)' has a truncated FAT architecture table.")
+        }
+        try handle.seek(toOffset: 8)
+        guard let table = try handle.read(upToCount: tableBytes), table.count == tableBytes else {
+            throw StringError("Universal framework binary '\(path)' could not read full FAT header.")
+        }
+        let wantCPU: UInt32 = architecture == "x86_64" ? 0x01000007 : 0x0100000C
+        for idx in 0..<Int(nfat) {
+            let base = idx * entrySize
+            let cpuType = readUInt32BE(table, at: base)
+            let offset: UInt64 = isFat64
+                ? readUInt64BE(table, at: base + 8)
+                : UInt64(readUInt32BE(table, at: base + 8))
+            let size: UInt64 = isFat64
+                ? readUInt64BE(table, at: base + 16)
+                : UInt64(readUInt32BE(table, at: base + 12))
+            if cpuType == wantCPU {
+                guard size >= 8 && offset <= fileSize && size <= fileSize - offset else {
+                    throw StringError("Universal framework binary '\(path)' has out-of-bounds '\(architecture)' slice.")
+                }
+                return (offset, size)
+            }
+        }
+        throw StringError("Universal framework binary '\(path)' does not contain a '\(architecture)' slice.")
+    }
+
+    private static func classifySliceHeader(_ sliceHeader: Data, path: String) throws -> DetectedFrameworkLinkage {
+        let archiveMagic = Data("!<arch>\n".utf8)
+        let thinMagic = Data("!<thin>\n".utf8)
+        if sliceHeader.starts(with: archiveMagic) || sliceHeader.starts(with: thinMagic) {
+            return .static
+        }
+        guard sliceHeader.count >= 32 else {
+            throw StringError("Framework Mach-O binary '\(path)' is shorter than a 64-bit Mach-O header.")
+        }
+        let magicBE = readUInt32BE(sliceHeader, at: 0)
+        let mhDylib: UInt32 = 6
+        let fileType: UInt32
+        if magicBE == 0xCFFAEDFE {
+            // 64-bit little-endian Mach-O: filetype is at byte offset 12 (little-endian).
+            fileType = readUInt32LE(sliceHeader, at: 12)
+        } else if magicBE == 0xFEEDFACF {
+            fileType = readUInt32BE(sliceHeader, at: 12)
+        } else {
+            throw StringError("Framework binary '\(path)' has unrecognized binary magic.")
+        }
+        guard fileType == mhDylib else {
+            throw StringError("Framework Mach-O binary '\(path)' has filetype \(fileType), expected MH_DYLIB (\(mhDylib)).")
+        }
+        return .dynamic
+    }
+
+    private static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
+        (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+
+    private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func readUInt64BE(_ data: Data, at offset: Int) -> UInt64 {
+        (UInt64(readUInt32BE(data, at: offset)) << 32) | UInt64(readUInt32BE(data, at: offset + 4))
+    }
+
+    public func assemble(_ request: Request) throws -> (appURL: URL, receipt: BuildReceipt) {
+        let fm = FileManager.default
+        guard !request.product.isEmpty && !request.product.contains("/") && request.product != "." && request.product != ".." else {
+            throw StringError("Product name '\(request.product)' must be a single path component.")
+        }
+        guard fm.fileExists(atPath: request.executableURL.path) else {
+            throw StringError("Compiled host executable missing at '\(request.executableURL.path)'.")
+        }
+
+        let staging = try TemporaryDirectory(name: "\(request.product).app")
+        let appURL = staging.url
+
+        let destExec = appURL.appendingPathComponent(request.executableName)
+        try fm.copyItem(at: request.executableURL, to: destExec)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destExec.path)
+
+        var frameworkEntries: [BuildReceipt.FrameworkEntry] = []
+        for fw in request.frameworks {
+            let embedded = fw.linkage == .dynamic
+            if embedded {
+                try embedDynamicFramework(fw, into: appURL, destination: request.destination)
+            }
+            frameworkEntries.append(.init(
+                name: fw.name,
+                bundleID: fw.bundleID,
+                linkage: fw.linkage,
+                embedded: embedded
+            ))
+        }
+
+        var stagedDestinations: Set<String> = [
+            "info.plist",
+            request.executableName.lowercased(),
+            "frameworks",
+        ]
+        var stagedCount = 0
+        for item in request.resources {
+            let copied = try stageResource(item, into: appURL, seen: &stagedDestinations)
+            if copied { stagedCount += 1 }
+        }
+
+        let plistData = try buildAppInfoPlist(for: request)
+        try plistData.write(to: appURL.appendingPathComponent("Info.plist"))
+
+        try fm.createDirectory(at: request.outputParentDir, withIntermediateDirectories: true)
+        let finalAppURL = request.outputParentDir.appendingPathComponent("\(request.product).app")
+        try? fm.removeItem(at: finalAppURL)
+        try staging.persist(at: finalAppURL)
+
+        let receipt = BuildReceipt(
+            schemaVersion: 2,
+            product: request.product,
+            bundleID: request.bundleID,
+            destination: request.destination,
+            hostSources: request.hostSourcePaths,
+            frameworks: frameworkEntries,
+            stagedResourceCount: stagedCount,
+            appBundlePath: finalAppURL.path
+        )
+        return (finalAppURL, receipt)
+    }
+
+    private func embedDynamicFramework(
+        _ fw: StagedFramework,
+        into appURL: URL,
+        destination: AppleBuildDestination
+    ) throws {
+        let fm = FileManager.default
+        let frameworksDir = appURL.appendingPathComponent("Frameworks", isDirectory: true)
+        try fm.createDirectory(at: frameworksDir, withIntermediateDirectories: true)
+        let destFW = frameworksDir.appendingPathComponent("\(fw.name).framework", isDirectory: true)
+        try? fm.removeItem(at: destFW)
+        try fm.copyItem(at: fw.frameworkURL, to: destFW)
+        try Self.verifyNoEscapingSymlinks(inside: destFW, allowedRoot: appURL)
+
+        let plistURL = destFW.appendingPathComponent("Info.plist")
+        var info: [String: Any] = [:]
+        if let data = try? Data(contentsOf: plistURL),
+           let loaded = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+            info = loaded
+        }
+        info["CFBundleIdentifier"] = fw.bundleID
+        info["CFBundleName"] = fw.name
+        info["CFBundleExecutable"] = fw.name
+        info["CFBundlePackageType"] = "FMWK"
+        info["CFBundleSupportedPlatforms"] = [destination.platform.sdkDirPlatform]
+        info["MinimumOSVersion"] = destination.minimumOS
+        info["CFBundleInfoDictionaryVersion"] = info["CFBundleInfoDictionaryVersion"] ?? "6.0"
+        info["CFBundleShortVersionString"] = info["CFBundleShortVersionString"] ?? "1.0"
+        info["CFBundleVersion"] = info["CFBundleVersion"] ?? "1"
+
+        let encoded = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        try encoded.write(to: plistURL)
+    }
+
+    private func stageResource(
+        _ item: BundleResourceCopy,
+        into appURL: URL,
+        seen: inout Set<String>
+    ) throws -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: item.source.path) else {
+            if item.optional { return false }
+            throw StringError("Required resource not found at '\(item.source.path)'.")
+        }
+        let cleaned = try Self.validateRelativeDestination(item.relativeDestination)
+        let folded = cleaned.lowercased()
+        guard seen.insert(folded).inserted else {
+            throw StringError("Resource destination collision or reserved path at '\(cleaned)'.")
+        }
+
+        let resolvedRoot = appURL.resolvingSymlinksInPath().path
+        let destURL = appURL.appendingPathComponent(cleaned).standardizedFileURL
+        try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let resolvedParent = destURL.deletingLastPathComponent().resolvingSymlinksInPath().path
+        guard resolvedParent == resolvedRoot || resolvedParent.hasPrefix(resolvedRoot + "/") else {
+            throw StringError("Resource destination '\(item.relativeDestination)' escapes app bundle.")
+        }
+        try fm.copyItem(at: item.source, to: destURL)
+        try Self.verifyNoEscapingSymlinks(inside: destURL, allowedRoot: appURL)
+        return true
+    }
+
+    private static func verifyNoEscapingSymlinks(inside target: URL, allowedRoot: URL) throws {
+        let fm = FileManager.default
+        let rootPath = allowedRoot.resolvingSymlinksInPath().path
+        let checkURL: (URL) throws -> Void = { candidate in
+            let resolved = candidate.resolvingSymlinksInPath().path
+            guard resolved == rootPath || resolved.hasPrefix(rootPath + "/") else {
+                throw StringError("Staged symlink '\(candidate.lastPathComponent)' escapes bundle root.")
+            }
+        }
+        try checkURL(target)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: target.path, isDirectory: &isDir), isDir.boolValue else { return }
+        if let enumerator = fm.enumerator(at: target, includingPropertiesForKeys: [.isSymbolicLinkKey]) {
+            for case let child as URL in enumerator {
+                let values = try child.resourceValues(forKeys: [.isSymbolicLinkKey])
+                if values.isSymbolicLink == true {
+                    try checkURL(child)
+                }
+            }
+        }
+    }
+
+    public static func validateRelativeDestination(_ path: String) throws -> String {
+        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else {
+            throw StringError("Resource destination path must not be empty.")
+        }
+        let parts = trimmed.split(separator: "/").map(String.init)
+        guard !parts.contains("..") && !parts.contains(".") else {
+            throw StringError("Resource destination '\(path)' contains forbidden traversal segment.")
+        }
+        return parts.joined(separator: "/")
+    }
+
+    private func buildAppInfoPlist(for request: Request) throws -> Data {
+        var info: [String: Any] = [
+            "CFBundleInfoDictionaryVersion": "6.0",
+            "CFBundleDevelopmentRegion": "en",
+            "CFBundleVersion": request.buildVersion,
+            "CFBundleShortVersionString": request.marketingVersion,
+            "MinimumOSVersion": request.destination.minimumOS,
+            "CFBundleIdentifier": request.bundleID,
+            "CFBundleName": request.product,
+            "CFBundleExecutable": request.executableName,
+            "CFBundleDisplayName": request.product,
+            "CFBundlePackageType": "APPL",
+            "UIDeviceFamily": [1, 2],
+            "UILaunchScreen": [String: Any](),
+        ]
+
+        if let hostPlistURL = request.hostInfoPlistURL {
+            let data = try Data(contentsOf: hostPlistURL)
+            guard let raw = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                throw StringError("Host Info.plist at '\(hostPlistURL.path)' is not a dictionary.")
+            }
+            let vars: [String: String] = [
+                "PRODUCT_NAME": request.product,
+                "EXECUTABLE_NAME": request.executableName,
+                "PRODUCT_BUNDLE_IDENTIFIER": request.bundleID,
+                "DEVELOPMENT_LANGUAGE": "en",
+                "MARKETING_VERSION": request.marketingVersion,
+                "CURRENT_PROJECT_VERSION": request.buildVersion,
+                "PRODUCT_BUNDLE_PACKAGE_TYPE": "APPL",
+            ]
+            for (key, value) in raw {
+                info[key] = Self.expandXcodeVariables(value, variables: vars)
+            }
+        }
+
+        // Enforce destination invariants after merging host plist.
+        info["CFBundleIdentifier"] = request.bundleID
+        info["CFBundleExecutable"] = request.executableName
+        info["CFBundlePackageType"] = "APPL"
+        info["CFBundleSupportedPlatforms"] = [request.destination.platform.sdkDirPlatform]
+        info["MinimumOSVersion"] = request.destination.minimumOS
+        info["LSRequiresIPhoneOS"] = true
+        if !request.destination.isSimulator {
+            info["UIRequiredDeviceCapabilities"] = ["arm64"]
+        }
+
+        return try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+    }
+
+    public static func expandXcodeVariables(_ value: Any, variables: [String: String]) -> Any {
+        if let str = value as? String {
+            var expanded = str
+            for (key, replacement) in variables {
+                expanded = expanded.replacingOccurrences(of: "$(\(key))", with: replacement)
+                expanded = expanded.replacingOccurrences(of: "${\(key)}", with: replacement)
+            }
+            return expanded
+        }
+        if let arr = value as? [Any] {
+            return arr.map { expandXcodeVariables($0, variables: variables) }
+        }
+        if let dict = value as? [String: Any] {
+            return dict.mapValues { expandXcodeVariables($0, variables: variables) }
+        }
+        return value
+    }
+}

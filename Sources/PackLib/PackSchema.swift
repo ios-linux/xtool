@@ -5,6 +5,131 @@ import XUtils
 public struct PackSchemaBase: Codable, Sendable {
     public enum Version: Int, Codable, Sendable {
         case v1 = 1
+        case v2 = 2
+    }
+
+    public enum FrameworkProducerKind: String, Codable, Sendable {
+        case gradle
+        case prebuilt
+    }
+
+    public enum FrameworkLinkageMode: String, Codable, Sendable {
+        case fromGradle
+        case `static`
+        case dynamic
+    }
+
+    public struct OriginalHost: Codable, Sendable, Equatable {
+        public var project: String?
+        public var target: String?
+        public var moduleName: String?
+        public var executableName: String?
+        public var sources: [String]?
+        public var bridgingHeader: String?
+        public var infoPath: String?
+        public var entitlementsPath: String?
+        public var deploymentTarget: String?
+        public var marketingVersion: String?
+        public var buildVersion: String?
+        public var swiftLanguageMode: String?
+        public var swiftDefines: [String]?
+        public var linkedFrameworks: [String]?
+        public var linkedLibraries: [String]?
+        public var extraSwiftFlags: [String]?
+        public var extraLinkerFlags: [String]?
+
+        public init(
+            project: String? = nil,
+            target: String? = nil,
+            moduleName: String? = nil,
+            executableName: String? = nil,
+            sources: [String]? = nil,
+            bridgingHeader: String? = nil,
+            infoPath: String? = nil,
+            entitlementsPath: String? = nil,
+            deploymentTarget: String? = nil,
+            marketingVersion: String? = nil,
+            buildVersion: String? = nil,
+            swiftLanguageMode: String? = nil,
+            swiftDefines: [String]? = nil,
+            linkedFrameworks: [String]? = nil,
+            linkedLibraries: [String]? = nil,
+            extraSwiftFlags: [String]? = nil,
+            extraLinkerFlags: [String]? = nil
+        ) {
+            self.project = project
+            self.target = target
+            self.moduleName = moduleName
+            self.executableName = executableName
+            self.sources = sources
+            self.bridgingHeader = bridgingHeader
+            self.infoPath = infoPath
+            self.entitlementsPath = entitlementsPath
+            self.deploymentTarget = deploymentTarget
+            self.marketingVersion = marketingVersion
+            self.buildVersion = buildVersion
+            self.swiftLanguageMode = swiftLanguageMode
+            self.swiftDefines = swiftDefines
+            self.linkedFrameworks = linkedFrameworks
+            self.linkedLibraries = linkedLibraries
+            self.extraSwiftFlags = extraSwiftFlags
+            self.extraLinkerFlags = extraLinkerFlags
+        }
+    }
+
+    public struct FrameworkConfig: Codable, Sendable, Equatable {
+        public var producer: FrameworkProducerKind
+        public var root: String?
+        public var wrapper: String?
+        public var module: String?
+        public var name: String
+        public var bundleID: String?
+        public var linkage: FrameworkLinkageMode?
+        public var frameworkPath: String?
+        public var gradleTask: String?
+        public var gradleArgs: [String]?
+        public var composeResourcesTask: String?
+        public var composeResourcesPath: String?
+
+        public init(
+            producer: FrameworkProducerKind,
+            root: String? = nil,
+            wrapper: String? = nil,
+            module: String? = nil,
+            name: String,
+            bundleID: String? = nil,
+            linkage: FrameworkLinkageMode? = nil,
+            frameworkPath: String? = nil,
+            gradleTask: String? = nil,
+            gradleArgs: [String]? = nil,
+            composeResourcesTask: String? = nil,
+            composeResourcesPath: String? = nil
+        ) {
+            self.producer = producer
+            self.root = root
+            self.wrapper = wrapper
+            self.module = module
+            self.name = name
+            self.bundleID = bundleID
+            self.linkage = linkage
+            self.frameworkPath = frameworkPath
+            self.gradleTask = gradleTask
+            self.gradleArgs = gradleArgs
+            self.composeResourcesTask = composeResourcesTask
+            self.composeResourcesPath = composeResourcesPath
+        }
+    }
+
+    public struct ResourceMapping: Codable, Sendable, Equatable {
+        public var source: String
+        public var destination: String
+        public var optional: Bool?
+
+        public init(source: String, destination: String, optional: Bool? = nil) {
+            self.source = source
+            self.destination = destination
+            self.optional = optional
+        }
     }
 
     public var version: Version
@@ -25,6 +150,13 @@ public struct PackSchemaBase: Codable, Sendable {
     /// Skip auto-creating the LSP support file if it's missing.
     public var skipLSP: Bool?
 
+    /// Version 2 original-host application configuration (Option A unified xtool).
+    public var host: OriginalHost?
+    /// Version 2 KMP / Kotlin/Native / prebuilt framework producers.
+    public var frameworks: [FrameworkConfig]?
+    /// Version 2 explicit resource destination mappings.
+    public var resourceMappings: [ResourceMapping]?
+
     public struct Extension: Codable, Sendable {
         public var product: String
         public var bundleID: String?
@@ -37,12 +169,15 @@ public struct PackSchemaBase: Codable, Sendable {
 @dynamicMemberLookup
 public struct PackSchema: Sendable {
     public typealias Extension = PackSchemaBase.Extension
+    public typealias OriginalHost = PackSchemaBase.OriginalHost
+    public typealias FrameworkConfig = PackSchemaBase.FrameworkConfig
+    public typealias ResourceMapping = PackSchemaBase.ResourceMapping
 
     public enum IDSpecifier: Sendable {
         case orgID(String)
         case bundleID(String)
 
-        func formBundleID(product: String) -> String {
+        public func formBundleID(product: String) -> String {
             switch self {
             case .orgID(let orgID): "\(orgID).\(product)"
             case .bundleID(let bundleID): bundleID
@@ -55,10 +190,6 @@ public struct PackSchema: Sendable {
 
     public init(validating base: PackSchemaBase) throws {
         self.base = base
-
-        if base.version != .v1 {
-            throw StringError("xtool.yml: Unsupported schema version: \(base.version.rawValue)")
-        }
 
         switch (base.bundleID, base.orgID) {
         case (let bundleID?, _):
@@ -75,6 +206,58 @@ public struct PackSchema: Sendable {
                 throw StringError("xtool.yml: iconPath should have a 'png' path extension. Got '\(ext)'.")
             }
         }
+
+        switch base.version {
+        case .v1:
+            if base.host != nil || base.frameworks != nil || base.resourceMappings != nil {
+                throw StringError("xtool.yml: host, frameworks, and resourceMappings require 'version: 2'.")
+            }
+        case .v2:
+            try Self.validateV2(base)
+        }
+    }
+
+    private static func validateV2(_ base: PackSchemaBase) throws {
+        guard let product = base.product, isSafeSingleComponent(product) else {
+            throw StringError("xtool.yml (v2): 'product' must be a single non-empty path component.")
+        }
+        guard let host = base.host else {
+            throw StringError("xtool.yml (v2): 'host' configuration is required to compile the original host.")
+        }
+        if let execName = host.executableName, !isSafeSingleComponent(execName) {
+            throw StringError("xtool.yml (v2): 'host.executableName' must be a single path component.")
+        }
+        let sources = host.sources ?? []
+        guard !sources.isEmpty else {
+            throw StringError("xtool.yml (v2): 'host.sources' must list the original application source files.")
+        }
+        guard sources.contains(where: { $0.lowercased().hasSuffix(".swift") }) else {
+            throw StringError("xtool.yml (v2): 'host.sources' must include at least one Swift source file.")
+        }
+
+        var seenFrameworks: Set<String> = []
+        for fw in base.frameworks ?? [] {
+            guard isSafeSingleComponent(fw.name) else {
+                throw StringError("xtool.yml (v2): framework 'name' must be a single non-empty path component.")
+            }
+            guard seenFrameworks.insert(fw.name.lowercased()).inserted else {
+                throw StringError("xtool.yml (v2): duplicate framework entry '\(fw.name)'.")
+            }
+            if fw.producer == .prebuilt && (fw.frameworkPath ?? "").isEmpty {
+                throw StringError("xtool.yml (v2): prebuilt framework '\(fw.name)' requires 'frameworkPath'.")
+            }
+            if fw.producer == .gradle && (fw.module ?? "").isEmpty && (fw.gradleTask ?? "").isEmpty {
+                throw StringError("xtool.yml (v2): gradle framework '\(fw.name)' requires 'module' or 'gradleTask'.")
+            }
+        }
+
+        for mapping in base.resourceMappings ?? [] {
+            _ = try BundleAssembler.validateRelativeDestination(mapping.destination)
+        }
+    }
+
+    private static func isSafeSingleComponent(_ value: String) -> Bool {
+        !value.isEmpty && value != "." && value != ".." && !value.contains("/") && !value.contains("\\")
     }
 
     // swiftlint:disable:next force_try

@@ -25,10 +25,37 @@ struct PackOperation {
     var triple: String?
     var buildOptions = BuildOptions(configuration: .debug)
     var xcode = false
+    var receiptPath: String?
+    var frameworkOnly = false
 
     @discardableResult
     func run() async throws -> URL {
         // TODO: support running inside a child directory
+
+        let configPath = URL(fileURLWithPath: "xtool.yml")
+        let explicitSchema: PackSchema?
+        if FileManager.default.fileExists(atPath: configPath.path) {
+            explicitSchema = try await PackSchema(url: configPath)
+        } else {
+            explicitSchema = nil
+        }
+
+        if let explicitSchema, explicitSchema.version == .v2 {
+            try await EnsureSDKOperation(quiet: true).run()
+            if xcode {
+                if let project = explicitSchema.host?.project {
+                    return URL(fileURLWithPath: project)
+                }
+                throw Console.Error("xtool.yml (v2) has no 'host.project' to open.")
+            }
+            return try await OriginalHostBuildOperation(
+                schema: explicitSchema,
+                triple: triple ?? Self.defaultTriple,
+                configuration: buildOptions.configuration,
+                receiptPath: receiptPath,
+                frameworkOnly: frameworkOnly
+            ).run()
+        }
 
         let contents = try FileManager.default.contentsOfDirectory(atPath: ".")
         guard contents.contains("Package.swift")
@@ -42,9 +69,8 @@ struct PackOperation {
         d.out.print("Planning...")
 
         let schema: PackSchema
-        let configPath = URL(fileURLWithPath: "xtool.yml")
-        if FileManager.default.fileExists(atPath: configPath.path) {
-            schema = try await PackSchema(url: configPath)
+        if let explicitSchema {
+            schema = explicitSchema
         } else {
             schema = .default
             d.out.print("""
@@ -144,7 +170,21 @@ struct DevBuildCommand: AsyncParsableCommand {
         )
     ) var triple: String?
 
+    @Option(
+        name: .long,
+        help: "Write sanitized JSON build receipt to this path (xtool.yml v2)"
+    ) var receipt: String?
+
+    @Flag(
+        name: .long,
+        help: "Stop after producing the KMP/Kotlin framework (xtool.yml v2)"
+    ) var frameworkOnly = false
+
     func run() async throws {
+        if frameworkOnly && ipa {
+            throw Console.Error("`--framework-only` cannot be combined with `--ipa`.")
+        }
+
         let signingAuthToken: AuthToken?
         if sign {
             guard let token = try AuthToken.savedIfPresent() else {
@@ -157,7 +197,9 @@ struct DevBuildCommand: AsyncParsableCommand {
 
         let url = try await PackOperation(
             triple: triple,
-            buildOptions: packOptions
+            buildOptions: packOptions,
+            receiptPath: receipt,
+            frameworkOnly: frameworkOnly
         ).run()
 
         if let signingAuthToken {
