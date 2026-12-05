@@ -169,9 +169,11 @@ let package = Package(
                 "XToolSupport",
                 "XCLIUtils",
                 "PackLib",
+                "KMPBuildSupport",
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "X509", package: "swift-certificates"),
                 .product(name: "CustomDump", package: "swift-custom-dump"),
+                .product(name: "Yams", package: "Yams"),
             ],
             swiftSettings: swiftSettings,
         ),
@@ -185,12 +187,27 @@ let package = Package(
             swiftSettings: swiftSettings,
         ),
         .target(
+            name: "KMPBuildSupport",
+            dependencies: [
+                "XUtils",
+                "PackLib",
+                .product(name: "SystemPackage", package: "swift-system"),
+                .product(
+                    name: "Subprocess",
+                    package: "swift-subprocess",
+                    condition: .when(platforms: [.linux, .macOS])
+                ),
+            ],
+            swiftSettings: swiftSettings,
+        ),
+        .target(
             name: "XToolSupport",
             dependencies: [
                 "SwiftyMobileDevice",
                 "XKit",
                 "XCLIUtils",
                 "PackLib",
+                "KMPBuildSupport",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "SystemPackage", package: "swift-system"),
                 .product(name: "Dependencies", package: "swift-dependencies"),
@@ -214,6 +231,7 @@ let package = Package(
                 .product(name: "Superutils", package: "xtool-core"),
                 .product(name: "Yams", package: "Yams"),
                 .product(name: "XcodeProjectFormat", package: "xcode-project-format"),
+                .product(name: "SystemPackage", package: "swift-system"),
             ],
             swiftSettings: swiftSettings,
         ),

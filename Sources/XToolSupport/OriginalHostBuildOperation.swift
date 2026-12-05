@@ -1,0 +1,232 @@
+import Foundation
+import KMPBuildSupport
+import PackLib
+import XCLIUtils
+import XKit
+import XUtils
+
+/// Executes Option A (`xtool.yml` version 2) builds: produces KMP/Gradle or prebuilt
+/// frameworks, compiles the application's original Swift/Obj-C host, assembles the
+/// `.app` bundle with validated unique nested bundle IDs and Compose/native resources,
+/// writes a sanitized receipt, and applies simulator ad-hoc entitlements/signing.
+struct OriginalHostBuildOperation: Sendable {
+    let schema: PackSchema
+    let triple: String
+    let configuration: BuildConfiguration
+    let receiptPath: String?
+    let frameworkOnly: Bool
+
+    func run() async throws -> URL {
+        guard let product = schema.product, let host = schema.host else {
+            throw Console.Error("xtool.yml (v2) requires 'product' and 'host'.")
+        }
+
+        let workingDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        let deploymentTarget = host.deploymentTarget ?? "16.0"
+
+        #if !os(macOS)
+        let darwinSDK = try DarwinSDK.current()
+            .orThrow(Console.Error("No Darwin SDK configured. Please run `xtool sdk install`."))
+        #else
+        let darwinSDK = try DarwinSDK.current()
+        #endif
+
+        let destination = try AppleBuildDestination.resolve(
+            triple: triple,
+            minimumOS: deploymentTarget,
+            darwinSDK: darwinSDK
+        )
+        let appBundleID = schema.idSpecifier.formBundleID(product: product)
+
+        let fwConfigs = schema.frameworks ?? []
+        let allocator = try BundleIdentityAllocator(appBundleID: appBundleID)
+        let allocatedIDs = try allocator.allocateFrameworkIDs(
+            fwConfigs.map { .init(name: $0.name, explicitBundleID: $0.bundleID) }
+        )
+
+        let producer = GradleFrameworkProducer()
+        var stagedFrameworks: [StagedFramework] = []
+        for fwConfig in fwConfigs {
+            d.out.print("Producing framework '\(fwConfig.name)' for \(destination.konanTarget)...")
+            let fwBundleID = allocatedIDs[fwConfig.name] ?? "\(appBundleID).\(fwConfig.name)"
+            let staged = try await producer.produce(
+                config: fwConfig,
+                bundleID: fwBundleID,
+                destination: destination,
+                configuration: configuration,
+                workingDirectory: workingDir
+            )
+            stagedFrameworks.append(staged)
+        }
+
+        if frameworkOnly {
+            guard let first = stagedFrameworks.first else {
+                throw Console.Error("--product-kind framework requires at least one entry under 'frameworks'.")
+            }
+            return first.frameworkURL
+        }
+
+        let (swiftSources, objcSources) = try resolveHostSources(host: host, workingDir: workingDir)
+        let executableName = host.executableName ?? product
+        let moduleName = host.moduleName ?? product
+
+        let buildTmp = try TemporaryDirectory(name: "xtool-v2-host")
+        let compiledExecutable = buildTmp.url.appendingPathComponent(executableName)
+
+        d.out.print("Compiling original host '\(moduleName)' for \(destination.clangTriple)...")
+        let compiler = OriginalHostCompiler()
+        let bridgingHeader = host.bridgingHeader.map { resolveURL($0, relativeTo: workingDir) }
+        _ = try await compiler.compile(.init(
+            moduleName: moduleName,
+            executableName: executableName,
+            destination: destination,
+            configuration: configuration,
+            swiftSources: swiftSources,
+            objcSources: objcSources,
+            bridgingHeader: bridgingHeader,
+            frameworks: stagedFrameworks,
+            swiftLanguageMode: host.swiftLanguageMode ?? "5",
+            swiftDefines: host.swiftDefines ?? [],
+            linkedFrameworks: host.linkedFrameworks ?? [],
+            linkedLibraries: host.linkedLibraries ?? [],
+            extraSwiftFlags: host.extraSwiftFlags ?? [],
+            extraLinkerFlags: host.extraLinkerFlags ?? [],
+            outputExecutableURL: compiledExecutable
+        ))
+
+        let resourceCopies = buildResourceCopies(
+            stagedFrameworks: stagedFrameworks,
+            schema: schema,
+            workingDir: workingDir
+        )
+        let hostInfoPlist = (host.infoPath ?? schema.infoPath).map { resolveURL($0, relativeTo: workingDir) }
+
+        d.out.print("Assembling \(product).app...")
+        let assembler = BundleAssembler()
+        let (bundleURL, receipt) = try assembler.assemble(.init(
+            product: product,
+            executableName: executableName,
+            bundleID: appBundleID,
+            destination: destination,
+            executableURL: compiledExecutable,
+            hostInfoPlistURL: hostInfoPlist,
+            hostSourcePaths: (swiftSources + objcSources).map(\.path),
+            frameworks: stagedFrameworks,
+            resources: resourceCopies,
+            marketingVersion: host.marketingVersion ?? "1.0.0",
+            buildVersion: host.buildVersion ?? "1",
+            outputParentDir: workingDir.appendingPathComponent("xtool", isDirectory: true)
+        ))
+
+        try await applySimulatorAdHocSigningIfNeeded(
+            bundleURL: bundleURL,
+            destination: destination,
+            entitlementsPath: host.entitlementsPath ?? schema.entitlementsPath,
+            workingDir: workingDir
+        )
+
+        if let receiptPath {
+            try writeReceipt(receipt, to: resolveURL(receiptPath, relativeTo: workingDir))
+        }
+
+        return bundleURL
+    }
+
+    private func resolveHostSources(
+        host: PackSchema.OriginalHost,
+        workingDir: URL
+    ) throws -> (swift: [URL], objc: [URL]) {
+        guard let explicit = host.sources, !explicit.isEmpty else {
+            throw Console.Error(
+                "xtool.yml (v2): explicit 'host.sources' are required for Linux compilation " +
+                "(Xcode project phase discovery is not yet automatic for '\(host.project ?? "unknown")')."
+            )
+        }
+        var swiftFiles: [URL] = []
+        var objcFiles: [URL] = []
+        for entry in explicit {
+            let url = resolveURL(entry, relativeTo: workingDir)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw Console.Error("Original host source file not found: '\(entry)'")
+            }
+            switch url.pathExtension.lowercased() {
+            case "swift":
+                swiftFiles.append(url)
+            case "m", "mm", "c":
+                objcFiles.append(url)
+            default:
+                throw Console.Error("Unsupported host source extension '\(url.pathExtension)' for '\(entry)'.")
+            }
+        }
+        return (swiftFiles, objcFiles)
+    }
+
+    private func buildResourceCopies(
+        stagedFrameworks: [StagedFramework],
+        schema: PackSchema,
+        workingDir: URL
+    ) -> [BundleResourceCopy] {
+        var copies: [BundleResourceCopy] = []
+        for fw in stagedFrameworks {
+            if let composeRes = fw.composeResourcesURL {
+                copies.append(.init(source: composeRes, relativeDestination: "compose-resources"))
+            }
+        }
+        for mapping in schema.resourceMappings ?? [] {
+            copies.append(.init(
+                source: resolveURL(mapping.source, relativeTo: workingDir),
+                relativeDestination: mapping.destination,
+                optional: mapping.optional ?? false
+            ))
+        }
+        for rootRes in schema.resources ?? [] {
+            let url = resolveURL(rootRes, relativeTo: workingDir)
+            copies.append(.init(source: url, relativeDestination: url.lastPathComponent))
+        }
+        if let icon = schema.iconPath {
+            let url = resolveURL(icon, relativeTo: workingDir)
+            copies.append(.init(source: url, relativeDestination: url.lastPathComponent))
+        }
+        return copies
+    }
+
+    private func applySimulatorAdHocSigningIfNeeded(
+        bundleURL: URL,
+        destination: AppleBuildDestination,
+        entitlementsPath: String?,
+        workingDir: URL
+    ) async throws {
+        guard destination.isSimulator || entitlementsPath != nil else { return }
+        var mapping: [URL: Data] = [:]
+        if let entitlementsPath {
+            let entURL = resolveURL(entitlementsPath, relativeTo: workingDir)
+            mapping[bundleURL] = try await Data(reading: entURL)
+        }
+        d.out.print("Applying ad-hoc signature...")
+        try await d.signer.sign(
+            app: bundleURL,
+            identity: .adhoc,
+            entitlementMapping: mapping,
+            deep: true,
+            progress: { _ in }
+        )
+    }
+
+    private func writeReceipt(_ receipt: BuildReceipt, to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(receipt)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try data.write(to: url)
+    }
+
+    private func resolveURL(_ raw: String, relativeTo base: URL) -> URL {
+        if (raw as NSString).isAbsolutePath {
+            return URL(fileURLWithPath: raw).standardizedFileURL
+        }
+        return URL(fileURLWithPath: raw, relativeTo: base).standardizedFileURL
+    }
+}
