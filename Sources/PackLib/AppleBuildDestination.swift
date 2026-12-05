@@ -23,6 +23,13 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
             case .iosDevice: "ios"
             }
         }
+
+        public var clangRuntimeSuffix: String {
+            switch self {
+            case .iosSimulator: "iossim"
+            case .iosDevice: "ios"
+            }
+        }
     }
 
     public let triple: String
@@ -37,6 +44,7 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
     public let toolsetBinPath: String?
     public let swiftResourcesPath: String?
     public let swiftPlatformLibPath: String?
+    public let clangResourceDirPath: String?
 
     public var isSimulator: Bool {
         platform == .iosSimulator
@@ -94,7 +102,8 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
             sdkRootPath: paths.sdkRoot?.path,
             toolsetBinPath: paths.toolsetBin?.path,
             swiftResourcesPath: paths.swiftResources?.path,
-            swiftPlatformLibPath: paths.swiftPlatformLib?.path
+            swiftPlatformLibPath: paths.swiftPlatformLib?.path,
+            clangResourceDirPath: paths.clangResourceDir?.path
         )
     }
 
@@ -122,6 +131,7 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
         let toolsetBin: URL?
         let swiftResources: URL?
         let swiftPlatformLib: URL?
+        let clangResourceDir: URL?
     }
 
     private struct SwiftSDKManifest: Decodable {
@@ -141,7 +151,13 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
             #if os(macOS)
             return resolveMacOSHostSDKPaths(platform: platform)
             #else
-            return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftResources: nil, swiftPlatformLib: nil)
+            return ResolvedSDKPaths(
+                sdkRoot: nil,
+                toolsetBin: nil,
+                swiftResources: nil,
+                swiftPlatformLib: nil,
+                clangResourceDir: nil
+            )
             #endif
         }
         let bundle = darwinSDK.bundle
@@ -186,12 +202,55 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
             )
         let swiftPlatformLib = swiftLibCandidate.dirExists ? swiftLibCandidate : nil
 
+        let clangResourceDir = resolveClangResourceDir(
+            bundle: bundle,
+            swiftResources: swiftResources,
+            platform: platform
+        )
+
         return ResolvedSDKPaths(
             sdkRoot: sdkRoot,
             toolsetBin: toolsetBin,
             swiftResources: swiftResources,
-            swiftPlatformLib: swiftPlatformLib
+            swiftPlatformLib: swiftPlatformLib,
+            clangResourceDir: clangResourceDir
         )
+    }
+
+    private static func resolveClangResourceDir(
+        bundle: URL,
+        swiftResources: URL?,
+        platform: Platform
+    ) -> URL? {
+        let rtRelativePath = "lib/darwin/libclang_rt.\(platform.clangRuntimeSuffix).a"
+        func hasRuntimeArchive(_ dir: URL) -> Bool {
+            FileManager.default.fileExists(atPath: dir.appendingPathComponent(rtRelativePath).path)
+        }
+
+        if let swiftClang = swiftResources?.appendingPathComponent("clang", isDirectory: true),
+           hasRuntimeArchive(swiftClang) {
+            return swiftClang.standardizedFileURL
+        }
+
+        let toolchainClangRoot = bundle.appendingPathComponent(
+            "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang",
+            isDirectory: true
+        )
+        if let versions = try? FileManager.default.contentsOfDirectory(
+            at: toolchainClangRoot,
+            includingPropertiesForKeys: nil
+        ) {
+            let candidates = versions
+                .filter(\.dirExists)
+                .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            if let matched = candidates.first(where: hasRuntimeArchive) {
+                return matched.standardizedFileURL
+            }
+        }
+        if hasRuntimeArchive(toolchainClangRoot) {
+            return toolchainClangRoot.standardizedFileURL
+        }
+        return nil
     }
 
     #if os(macOS)
@@ -207,12 +266,24 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
             try proc.run()
             proc.waitUntilExit()
             guard proc.terminationStatus == 0 else {
-                return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftResources: nil, swiftPlatformLib: nil)
+                return ResolvedSDKPaths(
+                    sdkRoot: nil,
+                    toolsetBin: nil,
+                    swiftResources: nil,
+                    swiftPlatformLib: nil,
+                    clangResourceDir: nil
+                )
             }
             let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !out.isEmpty else {
-                return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftResources: nil, swiftPlatformLib: nil)
+                return ResolvedSDKPaths(
+                    sdkRoot: nil,
+                    toolsetBin: nil,
+                    swiftResources: nil,
+                    swiftPlatformLib: nil,
+                    clangResourceDir: nil
+                )
             }
             let sdkURL = URL(fileURLWithPath: out, isDirectory: true)
             let devDir = sdkURL
@@ -226,10 +297,17 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
                 sdkRoot: sdkURL.dirExists ? sdkURL : nil,
                 toolsetBin: nil,
                 swiftResources: nil,
-                swiftPlatformLib: swiftLib.dirExists ? swiftLib : nil
+                swiftPlatformLib: swiftLib.dirExists ? swiftLib : nil,
+                clangResourceDir: nil
             )
         } catch {
-            return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftResources: nil, swiftPlatformLib: nil)
+            return ResolvedSDKPaths(
+                sdkRoot: nil,
+                toolsetBin: nil,
+                swiftResources: nil,
+                swiftPlatformLib: nil,
+                clangResourceDir: nil
+            )
         }
     }
     #endif

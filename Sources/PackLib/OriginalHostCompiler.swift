@@ -118,6 +118,12 @@ public struct OriginalHostCompiler: Sendable {
                 // Clang needs the linker flavor as well as the path to the SDK trampoline.
                 // Darwin SDK metadata lookup in clang uses -isysroot, while swiftc forwards -sdk as --sysroot.
                 args += ["-Xclang-linker", "-isysroot", "-Xclang-linker", sdkRoot]
+                if let clangResourceDir = request.destination.clangResourceDirPath,
+                   !hasCustomClangLinkerResourceDir(in: request.extraSwiftFlags) {
+                    // Darwin compiler-rt archives (libclang_rt.iossim.a / libclang_rt.ios.a, e.g.
+                    // __isPlatformVersionAtLeast) live under the Apple SDK Clang resource directory.
+                    args += ["-Xclang-linker", "-resource-dir", "-Xclang-linker", clangResourceDir]
+                }
                 let selectors = ["-use-ld", "-ld-path", "--ld-path", "-fuse-ld"]
                 let hasCustomLinker = request.extraSwiftFlags.contains { flag in
                     selectors.contains { flag == $0 || flag.hasPrefix($0 + "=") }
@@ -139,6 +145,12 @@ public struct OriginalHostCompiler: Sendable {
         args += ["-Xlinker", "-rpath", "-Xlinker", "@executable_path/Frameworks"]
         args += request.destination.availableSwiftCompatibilityArchives().flatMap { ["-Xlinker", $0.path] }
         return args
+    }
+
+    private static func hasCustomClangLinkerResourceDir(in flags: [String]) -> Bool {
+        zip(flags, flags.dropFirst()).contains { first, second in
+            first == "-Xclang-linker" && (second == "-resource-dir" || second.hasPrefix("-resource-dir="))
+        }
     }
 
     public func compile(_ request: Request) async throws -> URL {
