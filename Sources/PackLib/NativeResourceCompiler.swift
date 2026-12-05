@@ -1,0 +1,123 @@
+import Foundation
+import Subprocess
+import XUtils
+
+package struct NativeResourceCompiler {
+    package struct Output {
+        package var copies: [BundleResourceCopy] = []
+        package var partialInfoData: Data?
+    }
+
+    package let destination: AppleBuildDestination
+    package let module: String
+
+    private let environment: [String: String]
+
+    package init(
+        destination: AppleBuildDestination,
+        module: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        self.environment = environment
+        self.destination = destination
+        self.module = module
+    }
+
+    package func compile(_ host: PackSchema.OriginalHost, workingDir: URL, temporaryDir: URL) async throws -> Output {
+        var output = Output()
+        let catalogs = try (host.assetCatalogs ?? []).map {
+            try input($0, extension: "xcassets", directory: true, relativeTo: workingDir)
+        }
+        if !catalogs.isEmpty {
+            output = try await compileAssets(catalogs, icon: host.appIcon, in: temporaryDir)
+        } else if host.appIcon != nil {
+            throw StringError("host.appIcon requires host.assetCatalogs.")
+        }
+        for path in host.storyboards ?? [] {
+            let source = try input(path, extension: "storyboard", directory: false, relativeTo: workingDir)
+            output.copies.append(try await compileStoryboard(source, in: temporaryDir))
+        }
+        return output
+    }
+
+    private func input(_ path: String, extension suffix: String, directory: Bool, relativeTo base: URL) throws -> URL {
+        let url = URL(fileURLWithPath: path, relativeTo: base).standardizedFileURL
+        var isDir: ObjCBool = false
+        guard url.pathExtension == suffix, FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
+              isDir.boolValue == directory else {
+            throw StringError("Expected an existing .\(suffix) input at \(path).")
+        }
+        return url
+    }
+
+    private func freshDirectory(in parent: URL) throws -> URL {
+        let url = parent.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        return url
+    }
+
+    private func compileAssets(_ catalogs: [URL], icon: String?, in parent: URL) async throws -> Output {
+        let work = try freshDirectory(in: parent)
+        let products = try freshDirectory(in: work)
+        let partial = work.appendingPathComponent("partial.plist")
+        let args = ["--compile", products.path, "--output-partial-info-plist", partial.path,
+                    "--platform", destination.platform.toolchainPlatformDir, "--minimum-deployment-target", destination.minimumOS,
+                    "--target-device", "iphone", "--target-device", "ipad"]
+        let iconArgs = icon.map { ["--app-icon", $0] } ?? []
+        try await run(.assets, args + iconArgs + catalogs.map(\.path))
+        try ResourceOutput.requireDirectory(work)
+        let partialData = try ResourceOutput.readRegularFile(partial)
+        try ResourceOutput.requireDirectory(products)
+        try ResourceOutput.requireFile(products.appendingPathComponent("Assets.car"))
+        let copies = try ResourceOutput.children(products).map { url in
+            guard url.lastPathComponent == "Assets.car" || url.pathExtension.lowercased() == "png" else {
+                throw StringError("Unexpected actool output at \(url.path).")
+            }
+            try ResourceOutput.requireFile(url)
+            return BundleResourceCopy(source: url, relativeDestination: url.lastPathComponent)
+        }
+        return Output(copies: copies, partialInfoData: partialData)
+    }
+
+    private func compileStoryboard(_ source: URL, in parent: URL) async throws -> BundleResourceCopy {
+        let work = try freshDirectory(in: parent)
+        let localization = source.deletingLastPathComponent()
+        let localized = localization.pathExtension == "lproj"
+        let directory = localized ? work.appendingPathComponent(localization.lastPathComponent) : work
+        if localized {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        }
+        try await run(.storyboard, [
+            "--module", module, "--minimum-deployment-target", destination.minimumOS,
+            "--compilation-directory", directory.path, source.path,
+        ])
+        try ResourceOutput.requireDirectory(work)
+        try ResourceOutput.requireDirectory(directory)
+        let name = source.deletingPathExtension().lastPathComponent + ".storyboardc"
+        let result = directory.appendingPathComponent(name)
+        try ResourceOutput.validateStoryboard(result)
+        let path = localized ? localization.lastPathComponent + "/" + name : name
+        return BundleResourceCopy(source: result, relativeDestination: path)
+    }
+
+    private enum Tool {
+        case assets
+        case storyboard
+    }
+
+    private func run(_ tool: Tool, _ arguments: [String]) async throws {
+        let key = tool == .assets ? "XTOOL_ACTOOL" : "XTOOL_IBTOOL"
+        let override = environment[key]
+        let name = override ?? (tool == .assets ? "actool" : "x86sim")
+        let executable: Executable = name.contains("/") ? .path(.init(name)) : .name(name)
+        let prefix = tool == .storyboard && override == nil ? ["tool", "ibtool"] : []
+        let childEnvironment: Environment = tool == .storyboard ? .inherit.updating(["X86SIM_IBTOOL_STRICT": "1"]) : .inherit
+        try await Subprocess.run(
+            executable,
+            arguments: .init(prefix + arguments),
+            environment: childEnvironment,
+            output: .currentStandardOutput,
+            error: .currentStandardError
+        ).checkSuccess()
+    }
+}
