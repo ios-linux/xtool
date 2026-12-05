@@ -181,6 +181,32 @@ func selectedFrameworkUsesDetectedLinkage(_ linkage: DetectedFrameworkLinkage) a
     #expect(FileManager.default.fileExists(atPath: app.appendingPathComponent("Frameworks/Kit.framework/Kit").path) == embedded)
 }
 
+private func makeLegacyThinDylib(cpuType: UInt32) -> Data {
+    var data = Data()
+    func appendLE(_ value: UInt32) {
+        data.append(contentsOf: [
+            UInt8(value & 0xFF),
+            UInt8((value >> 8) & 0xFF),
+            UInt8((value >> 16) & 0xFF),
+            UInt8((value >> 24) & 0xFF),
+        ])
+    }
+    appendLE(0xFEEDFACF) // MH_MAGIC_64
+    appendLE(cpuType)
+    appendLE(0)
+    appendLE(6) // MH_DYLIB
+    appendLE(1) // ncmds
+    appendLE(16) // sizeofcmds
+    appendLE(0)
+    appendLE(0)
+    // LC_VERSION_MIN_IPHONEOS (16 bytes)
+    appendLE(0x25)
+    appendLE(16)
+    appendLE(0x000E0000) // version 14.0
+    appendLE(0x000E0000) // sdk 14.0
+    return data
+}
+
 @Test func rejectsMislabeledThinXCFrameworkSlice() async throws {
     let directory = try TemporaryDirectory(name: "mislabeled")
     let root = directory.url
@@ -216,4 +242,21 @@ func selectedFrameworkUsesDetectedLinkage(_ linkage: DetectedFrameworkLinkage) a
             workingDirectory: root
         )
     }
+    // Legacy x86_64 simulator dylib with LC_VERSION_MIN_IPHONEOS must be accepted for x86_64 simulator.
+    let simFramework = xcframework.appendingPathComponent("sim-x64/Kit.framework")
+    try FileManager.default.createDirectory(at: simFramework.appendingPathComponent("Headers"), withIntermediateDirectories: true)
+    try Data("// Kit".utf8).write(to: simFramework.appendingPathComponent("Headers/Kit.h"))
+    try makeLegacyThinDylib(cpuType: 0x01000007).write(to: simFramework.appendingPathComponent("Kit"))
+    let simManifest = ["AvailableLibraries": [slice("sim-x64", variant: "simulator", arch: ["x86_64"])]]
+    try PropertyListSerialization.data(fromPropertyList: simManifest, format: .xml, options: 0)
+        .write(to: xcframework.appendingPathComponent("Info.plist"))
+    let simX64Dest = try AppleBuildDestination.resolve(triple: "x86_64-apple-ios-simulator", minimumOS: "16.0")
+    let stagedLegacy = try await GradleFrameworkProducer().produce(
+        config: .init(producer: .prebuilt, name: "Kit", xcframeworkPath: "Kit.xcframework"),
+        bundleID: "example.Demo.Kit",
+        destination: simX64Dest,
+        configuration: .debug,
+        workingDirectory: root
+    )
+    #expect(stagedLegacy.linkage == .dynamic)
 }

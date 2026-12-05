@@ -314,8 +314,11 @@ public struct BundleAssembler: Sendable {
                 return
             }
             if cmd == 0x25 {
-                guard !expectedIsSimulator else {
-                    throw StringError("Framework Mach-O binary '\(path)' targets iPhoneOS, expected iOS Simulator.")
+                // Legacy LC_VERSION_MIN_IPHONEOS: x86_64 indicates iOS Simulator, arm64 indicates iPhoneOS device.
+                let cpuType = isLE ? readUInt32LE(sliceHeader, at: 4) : readUInt32BE(sliceHeader, at: 4)
+                let legacyIsSimulator = cpuType == 0x01000007
+                guard legacyIsSimulator == expectedIsSimulator else {
+                    throw StringError("Framework Mach-O binary '\(path)' legacy platform does not match destination.")
                 }
                 return
             }
