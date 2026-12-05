@@ -76,7 +76,12 @@ struct OriginalHostBuildOperation: Sendable {
         d.out.print("Compiling original host '\(moduleName)' for \(destination.clangTriple)...")
         let compiler = OriginalHostCompiler()
         let bridgingHeader = host.bridgingHeader.map { resolveURL($0, relativeTo: workingDir) }
-        _ = try await compiler.compile(.init(
+        let symbolTool = host.emitDSYM == true && configuration == .release
+            ? ReleaseSymbols.tool(for: destination) : nil
+        if host.emitDSYM == true && configuration == .release && symbolTool == nil {
+            d.out.print("Skipping release dSYM because dsymutil was not found.")
+        }
+        var request = OriginalHostCompiler.Request(
             moduleName: moduleName,
             executableName: executableName,
             destination: destination,
@@ -92,7 +97,13 @@ struct OriginalHostBuildOperation: Sendable {
             extraSwiftFlags: host.extraSwiftFlags ?? [],
             extraLinkerFlags: host.extraLinkerFlags ?? [],
             outputExecutableURL: compiledExecutable
-        ))
+        )
+        let objectDir = buildTmp.url.appendingPathComponent(UUID().uuidString)
+        if symbolTool != nil {
+            try FileManager.default.createDirectory(at: objectDir, withIntermediateDirectories: false)
+            request.symbolObjectsDirectory = objectDir
+        }
+        _ = try await compiler.compile(request)
 
         return try await assembleAndSign(
             product: product,
@@ -101,6 +112,7 @@ struct OriginalHostBuildOperation: Sendable {
             appBundleID: appBundleID,
             destination: destination,
             compiledExecutable: compiledExecutable,
+            symbolTool: symbolTool,
             host: host,
             hostSourcePaths: (swiftSources + objcSources).map(\.path),
             stagedFrameworks: stagedFrameworks,
@@ -117,6 +129,7 @@ struct OriginalHostBuildOperation: Sendable {
         appBundleID: String,
         destination: AppleBuildDestination,
         compiledExecutable: URL,
+        symbolTool: URL?,
         host: PackSchema.OriginalHost,
         hostSourcePaths: [String],
         stagedFrameworks: [StagedFramework],
@@ -157,8 +170,13 @@ struct OriginalHostBuildOperation: Sendable {
             workingDir: workingDir
         )
 
+        let executable = bundleURL.appendingPathComponent(executableName)
+        try await ReleaseSymbols.publish(for: executable, bundle: bundleURL, tool: symbolTool)
         if let receiptPath {
-            try writeReceipt(receipt, to: resolveURL(receiptPath, relativeTo: workingDir))
+            var detailed = receipt
+            try detailed.recordUUIDs(in: bundleURL, executable: executable)
+            detailed.dSYMBundleName = symbolTool.map { _ in bundleURL.lastPathComponent + ".dSYM" }
+            try writeReceipt(detailed, to: resolveURL(receiptPath, relativeTo: workingDir))
         }
 
         return bundleURL
@@ -257,7 +275,7 @@ struct OriginalHostBuildOperation: Sendable {
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        try data.write(to: url)
+        try data.write(to: url, options: .atomic)
     }
 
     private func resolveURL(_ raw: String, relativeTo base: URL) -> URL {

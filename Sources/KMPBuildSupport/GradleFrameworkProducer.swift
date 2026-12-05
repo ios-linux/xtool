@@ -139,6 +139,7 @@ public struct GradleFrameworkProducer: Sendable {
         try await Subprocess.run(
             .path(FilePath(wrapperURL.path)),
             arguments: .init(args),
+            environment: HostToolEnvironment.child(),
             workingDirectory: FilePath(projectRoot.path),
             output: .currentStandardOutput,
             error: .currentStandardError

@@ -105,6 +105,7 @@ private func makeThinDylib(cpuType: UInt32 = 0x0100000C, platform: UInt32 = 2) -
         return url
     }
     let assetTool = try tool("asset tool", """
+        if [ "$(uname -s)" = Linux ]; then test "$LD_LIBRARY_PATH" = /option-a-test-host; fi
         test "$1" = --compile
         test "$3" = --output-partial-info-plist
         printf car > "$2/Assets.car"
@@ -112,6 +113,7 @@ private func makeThinDylib(cpuType: UInt32 = 0x0100000C, platform: UInt32 = 2) -
         printf '%s' '<plist version="1.0"><dict><key>CFBundleIconName</key><string>Primary</string></dict></plist>' > "$4"
         """)
     let ibTool = try tool("ib tool", """
+        if [ "$(uname -s)" = Linux ]; then test "$LD_LIBRARY_PATH" = /option-a-test-host; fi
         test "$X86SIM_IBTOOL_STRICT" = 1
         test "$5" = --compilation-directory
         mkdir "$6/Launch.storyboardc"
@@ -129,6 +131,7 @@ private func makeThinDylib(cpuType: UInt32 = 0x0100000C, platform: UInt32 = 2) -
         storyboards: ["Base.lproj/Launch.storyboard"]
     )
     let compiler = NativeResourceCompiler(destination: destination, module: "Demo", environment: [
+        "XTOOL_HOST_LD_LIBRARY_PATH": "/option-a-test-host",
         "XTOOL_ACTOOL": assetTool.path, "XTOOL_IBTOOL": ibTool.path,
     ])
     let result = try await compiler.compile(host, workingDir: root, temporaryDir: root)
