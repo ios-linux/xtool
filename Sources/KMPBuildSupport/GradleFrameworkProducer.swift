@@ -195,7 +195,8 @@ public struct GradleFrameworkProducer: Sendable {
         let key = "kotlin.native.binary.enableDebugTransparentStepping"
         let systemKey = "org.gradle.project." + key
         let prefixes = [
-            "-P", "--project-prop=", "", "-Dorg.gradle.project.", "--system-prop=org.gradle.project.", "org.gradle.project.",
+            "-P", "-P=", "--project-prop=", "",
+            "-Dorg.gradle.project.", "-D=org.gradle.project.", "--system-prop=org.gradle.project.", "org.gradle.project.",
         ]
         if arguments.contains(where: { arg in
             prefixes.contains { arg == $0 + key || arg.hasPrefix($0 + key + "=") }
@@ -221,6 +222,7 @@ public struct GradleFrameworkProducer: Sendable {
             func value(short: String, long: String) -> String? {
                 if arg == short || arg == long { return arguments.dropFirst(index + 1).first }
                 if arg.hasPrefix(long + "=") { return String(arg.dropFirst(long.count + 1)) }
+                if arg.hasPrefix(short + "=") { return String(arg.dropFirst(short.count + 1)) }
                 if arg.hasPrefix(short), arg != short { return String(arg.dropFirst(short.count)) }
                 return nil
             }

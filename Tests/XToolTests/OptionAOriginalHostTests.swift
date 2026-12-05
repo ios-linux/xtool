@@ -121,7 +121,13 @@ import Yams
         return GradleFrameworkProducer.debugSteppingDefault(arguments: args, projectRoot: root, environment: environment)
     }
     #expect(flags(["-P" + key + "Extra=true"]) == ["-P" + key + "=false"])
-    for args in [["-P" + key + "=true"], ["--project-prop", key + "=false"], ["-Dorg.gradle.project." + key + "=true"]] {
+    let prop = key + "=true"
+    let systemProp = "org.gradle.project." + prop
+    for args in [
+        ["-P" + prop], ["-P=" + prop], ["-P", prop], ["--project-prop", prop], ["--project-prop=" + prop],
+        ["-D" + systemProp], ["-D=" + systemProp], ["-D", systemProp],
+        ["--system-prop", systemProp], ["--system-prop=" + systemProp],
+    ] {
         #expect(flags(args).isEmpty)
     }
     #expect(flags([], ["ORG_GRADLE_PROJECT_" + key: "true"]).isEmpty)
@@ -129,6 +135,11 @@ import Yams
     #if os(macOS)
     #expect(GradleFrameworkProducer.frameworkPropertyDefaults(configuration: .debug, arguments: [], projectRoot: root).isEmpty)
     #endif
+    let home = root.appending(path: "custom-home", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try Data(prop.utf8).write(to: home.appending(path: "gradle.properties"))
+    #expect(flags(["-g=" + home.path]).isEmpty)
+
     let props = root.appending(path: "gradle.properties")
     try Data(("# " + key + "=true\n").utf8).write(to: props)
     #expect(flags() == ["-P" + key + "=false"])

@@ -118,7 +118,13 @@ public struct OriginalHostCompiler: Sendable {
                 // Clang needs the linker flavor as well as the path to the SDK trampoline.
                 // Darwin SDK metadata lookup in clang uses -isysroot, while swiftc forwards -sdk as --sysroot.
                 args += ["-Xclang-linker", "-isysroot", "-Xclang-linker", sdkRoot]
-                args += ["-use-ld=lld", "-ld-path=\(lld.path)"]
+                let selectors = ["-use-ld", "-ld-path", "--ld-path", "-fuse-ld"]
+                let hasCustomLinker = request.extraSwiftFlags.contains { flag in
+                    selectors.contains { flag == $0 || flag.hasPrefix($0 + "=") }
+                }
+                if !hasCustomLinker {
+                    args += ["-use-ld=lld", "-ld-path=\(lld.path)"]
+                }
             }
         }
         let sdkSwiftLib = URL(fileURLWithPath: sdkRoot).appendingPathComponent("usr/lib/swift")
