@@ -35,6 +35,7 @@ public struct PackSchemaBase: Codable, Sendable {
         public var deploymentTarget: String?
         public var marketingVersion: String?
         public var buildVersion: String?
+        public var emitDSYM: Bool?
         public var swiftLanguageMode: String?
         public var swiftDefines: [String]?
         public var linkedFrameworks: [String]?
@@ -58,6 +59,7 @@ public struct PackSchemaBase: Codable, Sendable {
             deploymentTarget: String? = nil,
             marketingVersion: String? = nil,
             buildVersion: String? = nil,
+            emitDSYM: Bool? = nil,
             swiftLanguageMode: String? = nil,
             swiftDefines: [String]? = nil,
             linkedFrameworks: [String]? = nil,
@@ -80,6 +82,7 @@ public struct PackSchemaBase: Codable, Sendable {
             self.deploymentTarget = deploymentTarget
             self.marketingVersion = marketingVersion
             self.buildVersion = buildVersion
+            self.emitDSYM = emitDSYM
             self.swiftLanguageMode = swiftLanguageMode
             self.swiftDefines = swiftDefines
             self.linkedFrameworks = linkedFrameworks

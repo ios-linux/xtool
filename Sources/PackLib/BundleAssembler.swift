@@ -49,6 +49,7 @@ public struct BuildReceipt: Sendable, Codable, Equatable {
         public let name: String
         public let bundleID: String
         public let linkage: DetectedFrameworkLinkage
+        package var machOUUIDs: [MachOUUID.Slice]?
         public let embedded: Bool
     }
 
@@ -57,9 +58,20 @@ public struct BuildReceipt: Sendable, Codable, Equatable {
     public let bundleID: String
     public let destination: AppleBuildDestination
     public let hostSources: [String]
-    public let frameworks: [FrameworkEntry]
+    package var hostMachOUUIDs: [MachOUUID.Slice]?
+    package var dSYMBundleName: String?
+    public internal(set) var frameworks: [FrameworkEntry]
     public let stagedResourceCount: Int
     public let appBundlePath: String
+
+    package mutating func recordUUIDs(in bundle: URL, executable: URL) throws {
+        hostMachOUUIDs = try MachOUUID.read(from: executable)
+        for index in frameworks.indices where frameworks[index].embedded {
+            let name = frameworks[index].name
+            let binary = bundle.appendingPathComponent("Frameworks/\(name).framework/\(name)")
+            frameworks[index].machOUUIDs = try MachOUUID.read(from: binary)
+        }
+    }
 }
 
 /// Shared bundle assembly engine for Option A original-host iOS apps.

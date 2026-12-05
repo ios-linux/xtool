@@ -20,6 +20,7 @@ public struct OriginalHostCompiler: Sendable {
         public let linkedLibraries: [String]
         public let extraSwiftFlags: [String]
         public let extraLinkerFlags: [String]
+        package var symbolObjectsDirectory: URL?
         public let outputExecutableURL: URL
 
         public init(
@@ -140,6 +141,10 @@ public struct OriginalHostCompiler: Sendable {
             withIntermediateDirectories: true
         )
 
+        if let directory = request.symbolObjectsDirectory {
+            return try await linkWithDebugObjects(request, sdkRoot: sdkRoot, directory: directory)
+        }
+
         var objcObjects: [URL] = []
         if !request.objcSources.isEmpty {
             let objDir = try TemporaryDirectory(name: "xtool-objc-objs")
@@ -152,6 +157,38 @@ public struct OriginalHostCompiler: Sendable {
         }
 
         return try await linkHost(request: request, sdkRoot: sdkRoot, objcObjects: [])
+    }
+
+    private func linkWithDebugObjects(_ request: Request, sdkRoot: String, directory: URL) async throws -> URL {
+        guard !request.swiftSources.isEmpty else {
+            throw StringError("Objective-C-only host linking is not yet implemented; supply Swift host sources.")
+        }
+        let swiftc = try await BuildSettings.swiftcURL()
+        let swiftObject = directory.appendingPathComponent("host-swift.o")
+        var compileArgs = Self.baseCompilerFlags(for: request, sdkRoot: sdkRoot)
+        for framework in request.frameworks {
+            compileArgs += ["-F", framework.frameworkURL.deletingLastPathComponent().path]
+        }
+        compileArgs += request.extraSwiftFlags + ["-g", "-whole-module-optimization", "-emit-object"]
+        compileArgs += request.swiftSources.map(\.path) + ["-o", swiftObject.path]
+        try await Subprocess.run(
+            .path(swiftc), arguments: .init(compileArgs), output: .currentStandardOutput, error: .currentStandardError
+        ).checkSuccess()
+
+        var objects = [swiftObject.path]
+        for (index, source) in request.objcSources.enumerated() {
+            let object = directory.appendingPathComponent("host-objc-\(index).o")
+            try await compileObjCSource(source, to: object, request: request, sdkRoot: sdkRoot)
+            objects.append(object.path)
+        }
+        var linkArgs = ["-sdk", sdkRoot, "-target", request.destination.clangTriple]
+        linkArgs += Self.frameworkAndLinkerFlags(for: request, sdkRoot: sdkRoot)
+        linkArgs += request.extraSwiftFlags + request.extraLinkerFlags.flatMap { ["-Xlinker", $0] }
+        linkArgs += objects + ["-o", request.outputExecutableURL.path]
+        try await Subprocess.run(
+            .path(swiftc), arguments: .init(linkArgs), output: .currentStandardOutput, error: .currentStandardError
+        ).checkSuccess()
+        return request.outputExecutableURL
     }
 
     private func compileObjCSource(
@@ -174,6 +211,7 @@ public struct OriginalHostCompiler: Sendable {
         for fw in request.frameworks {
             args += ["-F", fw.frameworkURL.deletingLastPathComponent().path]
         }
+        if request.symbolObjectsDirectory != nil { args.append("-g") }
         args += ["-c", source.path, "-o", objectURL.path]
 
         try await Subprocess.run(

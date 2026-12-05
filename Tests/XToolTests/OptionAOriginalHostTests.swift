@@ -194,6 +194,13 @@ import Yams
         outputParentDir: tmp.appendingPathComponent("out", isDirectory: true)
     ))
 
+    var detailed = receipt
+    try detailed.recordUUIDs(in: appURL, executable: appURL.appendingPathComponent("Parlor"))
+    #expect(detailed.hostMachOUUIDs?.first?.cpuType == 0x0100000c)
+    #expect(detailed.frameworks.first?.machOUUIDs == detailed.hostMachOUUIDs)
+    let encoded = try JSONEncoder().encode(detailed)
+    let decoded = try JSONDecoder().decode(BuildReceipt.self, from: encoded)
+    #expect(decoded == detailed)
     #expect(receipt.bundleID == "me.parlor.ios.debug")
     #expect(receipt.frameworks.count == 1)
     #expect(receipt.frameworks.first?.embedded == true)

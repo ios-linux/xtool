@@ -111,7 +111,8 @@ package struct NativeResourceCompiler {
         let name = override ?? (tool == .assets ? "actool" : "x86sim")
         let executable: Executable = name.contains("/") ? .path(.init(name)) : .name(name)
         let prefix = tool == .storyboard && override == nil ? ["tool", "ibtool"] : []
-        let childEnvironment: Environment = tool == .storyboard ? .inherit.updating(["X86SIM_IBTOOL_STRICT": "1"]) : .inherit
+        let base = HostToolEnvironment.child(environment)
+        let childEnvironment = tool == .storyboard ? base.updating(["X86SIM_IBTOOL_STRICT": "1"]) : base
         try await Subprocess.run(
             executable,
             arguments: .init(prefix + arguments),
