@@ -30,6 +30,32 @@ struct SDKBuilderTests {
         #expect(destination == "../../../../../Library/Frameworks/XCTest.framework")
     }
 
+    @Test(arguments: ["arm64-apple-ios", "arm64-apple-ios-simulator"])
+    func originalHostSelectsBundledMachOLinker(triple: String) throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let bin = fixture.output.appending(path: "toolset/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let sdk = try #require(DarwinSDK(bundle: fixture.output))
+        let destination = try AppleBuildDestination.resolve(triple: triple, minimumOS: "16.0", darwinSDK: sdk)
+        let request = OriginalHostCompiler.Request(
+            moduleName: "Host", executableName: "Host", destination: destination,
+            configuration: .release, swiftSources: [fixture.root.appending(path: "Host.swift")],
+            outputExecutableURL: fixture.root.appending(path: "Host")
+        )
+        func arguments() -> [String] {
+            OriginalHostCompiler.buildSwiftcArguments(for: request, sdkRoot: fixture.root.path, objcObjects: [])
+        }
+        #expect(!arguments().contains { $0.hasPrefix("-use-ld=") || $0.hasPrefix("-ld-path=") || $0 == "-Xclang-linker" })
+        let linker = bin.appending(path: "ld64.lld")
+        try Data().write(to: linker)
+        let args = arguments()
+        let selection = args.filter { $0.hasPrefix("-use-ld=") || $0.hasPrefix("-ld-path=") }
+        #expect(selection == ["-use-ld=lld", "-ld-path=\(linker.path)"])
+        let forwarded = zip(args, args.dropFirst()).filter { $0.0 == "-Xclang-linker" }.map { $0.1 }
+        #expect(forwarded == ["-isysroot", fixture.root.path])
+    }
+
     @Test func originalHostUsesSlimSDKSwiftResources() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
