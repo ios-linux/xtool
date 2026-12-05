@@ -25,6 +25,7 @@ public struct PackSchemaBase: Codable, Sendable {
         public var moduleName: String?
         public var executableName: String?
         public var sources: [String]?
+        public var processedResourcesDirectory: String?
         public var bridgingHeader: String?
         public var infoPath: String?
         public var entitlementsPath: String?
@@ -44,6 +45,7 @@ public struct PackSchemaBase: Codable, Sendable {
             moduleName: String? = nil,
             executableName: String? = nil,
             sources: [String]? = nil,
+            processedResourcesDirectory: String? = nil,
             bridgingHeader: String? = nil,
             infoPath: String? = nil,
             entitlementsPath: String? = nil,
@@ -62,6 +64,7 @@ public struct PackSchemaBase: Codable, Sendable {
             self.moduleName = moduleName
             self.executableName = executableName
             self.sources = sources
+            self.processedResourcesDirectory = processedResourcesDirectory
             self.bridgingHeader = bridgingHeader
             self.infoPath = infoPath
             self.entitlementsPath = entitlementsPath

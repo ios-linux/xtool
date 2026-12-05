@@ -267,3 +267,27 @@ import Yams
         _ = try BundleAssembler.detectFrameworkLinkage(at: fwURL, name: "Truncated", architecture: "arm64")
     }
 }
+
+@Test func processedResourcesStayInsideTheirSourceRoots() throws {
+    let fm = FileManager.default
+    let sandbox = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: sandbox) }
+    let work = sandbox.appendingPathComponent("work")
+    let resources = work.appendingPathComponent("generated")
+    let nested = resources.appendingPathComponent("nested")
+    let outside = sandbox.appendingPathComponent("work-other")
+    for dir in [nested, outside] {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    func entries(_ path: String) throws -> [URL] {
+        try BundleAssembler.processedResourceEntries(path, workingDir: work)
+    }
+    #expect(try entries("generated").map(\.lastPathComponent) == ["nested"])
+    for invalid in [resources.path, "../work-other", ".", ""] {
+        #expect(throws: Error.self) { try entries(invalid) }
+    }
+    try fm.createSymbolicLink(at: work.appendingPathComponent("alias"), withDestinationURL: outside)
+    #expect(throws: Error.self) { try entries("alias") }
+    try fm.createSymbolicLink(at: nested.appendingPathComponent("alias"), withDestinationURL: outside)
+    #expect(throws: Error.self) { try entries("generated") }
+}

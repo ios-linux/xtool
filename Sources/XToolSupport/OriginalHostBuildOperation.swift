@@ -94,7 +94,7 @@ struct OriginalHostBuildOperation: Sendable {
             outputExecutableURL: compiledExecutable
         ))
 
-        let resourceCopies = buildResourceCopies(
+        let resourceCopies = try buildResourceCopies(
             stagedFrameworks: stagedFrameworks,
             schema: schema,
             workingDir: workingDir
@@ -165,8 +165,13 @@ struct OriginalHostBuildOperation: Sendable {
         stagedFrameworks: [StagedFramework],
         schema: PackSchema,
         workingDir: URL
-    ) -> [BundleResourceCopy] {
+    ) throws -> [BundleResourceCopy] {
         var copies: [BundleResourceCopy] = []
+        if let dir = schema.host?.processedResourcesDirectory {
+            for entry in try BundleAssembler.processedResourceEntries(dir, workingDir: workingDir) {
+                copies.append(.init(source: entry, relativeDestination: entry.lastPathComponent))
+            }
+        }
         for fw in stagedFrameworks {
             if let composeRes = fw.composeResourcesURL {
                 copies.append(.init(source: composeRes, relativeDestination: "compose-resources"))

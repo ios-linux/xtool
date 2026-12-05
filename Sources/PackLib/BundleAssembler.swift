@@ -64,6 +64,44 @@ public struct BuildReceipt: Sendable, Codable, Equatable {
 
 /// Shared bundle assembly engine for Option A original-host iOS apps.
 public struct BundleAssembler: Sendable {
+    package static func processedResourceEntries(_ relative: String, workingDir: URL) throws -> [URL] {
+        let fm = FileManager.default
+        func canonical(_ url: URL) -> URL {
+            url.resolvingSymlinksInPath().standardizedFileURL
+        }
+        func strictlyInside(_ url: URL, _ parent: URL) -> Bool {
+            let path = url.pathComponents
+            let prefix = parent.pathComponents
+            return path.count > prefix.count && path.starts(with: prefix)
+        }
+        guard !relative.isEmpty, !relative.hasPrefix("/"),
+              !relative.split(separator: "/").contains("..") else {
+            throw StringError("Expected a relative processed resource directory.")
+        }
+        let workspace = canonical(workingDir)
+        let root = canonical(workspace.appendingPathComponent(relative))
+        guard strictlyInside(root, workspace) else {
+            throw StringError("Processed resource directory escapes the working directory.")
+        }
+        var visited: Set<URL> = [root]
+        func children(of dir: URL) throws -> [URL] {
+            try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        }
+        let entries = try children(of: root)
+        var pending = entries
+        while let entry = pending.popLast() {
+            let target = canonical(entry)
+            var directory: ObjCBool = false
+            guard strictlyInside(target, root), fm.fileExists(atPath: target.path, isDirectory: &directory) else {
+                throw StringError("Invalid processed resource entry: " + entry.lastPathComponent)
+            }
+            if directory.boolValue, visited.insert(target).inserted {
+                pending.append(contentsOf: try children(of: target))
+            }
+        }
+        return entries.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
     public struct Request: Sendable {
         public let product: String
         public let executableName: String
@@ -404,7 +442,6 @@ public struct BundleAssembler: Sendable {
             "CFBundleDisplayName": request.product,
             "CFBundlePackageType": "APPL",
             "UIDeviceFamily": [1, 2],
-            "UILaunchScreen": [String: Any](),
         ]
 
         if let hostPlistURL = request.hostInfoPlistURL {
@@ -424,6 +461,10 @@ public struct BundleAssembler: Sendable {
             for (key, value) in raw {
                 info[key] = Self.expandXcodeVariables(value, variables: vars)
             }
+        }
+
+        if info["UILaunchScreen"] == nil, info["UILaunchStoryboardName"] == nil {
+            info["UILaunchScreen"] = [String: Any]()
         }
 
         // Enforce destination invariants after merging host plist.
