@@ -93,6 +93,34 @@ struct SDKBuilderTests {
         }
     }
 
+    @Test(arguments: ["iPhoneOS", "iPhoneSimulator"])
+    func stagedImportRejectsMalformedSettingsPlist(platform: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.addSDK("iPhoneOS")
+        try fixture.addSDK("iPhoneSimulator")
+        let plist = fixture.app.appending(path: "Contents/\(fixture.sdkPath(platform))/SDKSettings.plist")
+        try Data("not a valid plist".utf8).write(to: plist)
+
+        await #expect(throws: Console.Error.self) {
+            try await fixture.importDeveloper(mode: .buildSlim)
+        }
+    }
+
+    @Test(arguments: ["iPhoneOS", "iPhoneSimulator"])
+    func stagedImportRejectsEmptySDKPayload(platform: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.addSDK("iPhoneOS")
+        try fixture.addSDK("iPhoneSimulator")
+        let libSystem = fixture.app.appending(path: "Contents/\(fixture.sdkPath(platform))/usr/lib/libSystem.tbd")
+        try FileManager.default.removeItem(at: libSystem)
+
+        await #expect(throws: Console.Error.self) {
+            try await fixture.importDeveloper(mode: .buildSlim)
+        }
+    }
+
     private struct Fixture {
         let root: URL
         var app: URL { root.appending(path: "Xcode.app") }
@@ -126,8 +154,20 @@ struct SDKBuilderTests {
                 at: sdk.appending(path: "System/Library/Frameworks"),
                 withIntermediateDirectories: true
             )
-            let sdkSettings = #"{"CanonicalName":"\#(platform.lowercased())27.2"}"#
+            try FileManager.default.createDirectory(
+                at: sdk.appending(path: "usr/lib"),
+                withIntermediateDirectories: true
+            )
+            try Data("--- !tapi-tbd\n".utf8).write(to: sdk.appending(path: "usr/lib/libSystem.tbd"))
+            let canonical = "\(platform.lowercased())27.2"
+            let sdkSettings = #"{"CanonicalName":"\#(canonical)"}"#
             try Data(sdkSettings.utf8).write(to: sdk.appending(path: "SDKSettings.json"))
+            let plistData = try PropertyListSerialization.data(
+                fromPropertyList: ["CanonicalName": canonical],
+                format: .xml,
+                options: 0
+            )
+            try plistData.write(to: sdk.appending(path: "SDKSettings.plist"))
 
             let sdks = sdk.deletingLastPathComponent()
             if withAlias {

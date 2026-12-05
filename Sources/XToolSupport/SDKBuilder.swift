@@ -620,6 +620,21 @@ struct SDKBuilder {
               [expected, versioned].contains(settings.canonicalName.lowercased()) else {
             throw Console.Error("Invalid SDK settings for \(platform.rawValue) at '\(manifest.path)'")
         }
+
+        let plistURL = root.appending(path: "SDKSettings.plist")
+        if FileManager.default.fileExists(atPath: plistURL.path) {
+            guard let plistData = try? Data(contentsOf: plistURL),
+                  let raw = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+                  let plistName = raw["CanonicalName"] as? String,
+                  [expected, versioned].contains(plistName.lowercased()) else {
+                throw Console.Error("Invalid SDK settings plist for \(platform.rawValue) at '\(plistURL.path)'")
+            }
+        }
+
+        let libSystem = root.appending(path: "usr/lib/libSystem.tbd")
+        guard FileManager.default.fileExists(atPath: libSystem.path) else {
+            throw Console.Error("Missing essential SDK payload for \(platform.rawValue) at '\(libSystem.path)'")
+        }
     }
 
     private func finalizeDeveloper(in dev: URL) throws -> SDKDefinition {
