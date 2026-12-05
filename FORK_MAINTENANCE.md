@@ -21,3 +21,11 @@ This repository is the `ios-linux` organization's maintained fork of [`xtool-org
 4. Merge conflicts abort cleanly, list all conflicting files, and open/update a single `merge-conflict` issue.
 5. Automated sync **never auto-merges** unverified upstream changes into `main`.
 6. Note: To allow the default `GITHUB_TOKEN` to create PRs directly without a PAT, enable **Organization Settings → Actions → General → Workflow permissions → "Allow GitHub Actions to create and approve pull requests"**, or configure a repository secret `UPSTREAM_SYNC_TOKEN`.
+
+## GitHub-Hosted Runner Policy (Elimination of `ubuntu-on-macos`)
+
+- Upstream `integration.yml` previously required a custom self-hosted runner (`ubuntu-on-macos` via `xtool-org/mac-actions-runner`).
+- This maintained fork has **eliminated all self-hosted runner dependencies**:
+  - `.github/workflows/integration.yml` now runs on standard free GitHub-hosted `ubuntu-24.04` (x86_64) and `ubuntu-24.04-arm` (aarch64) runners using `./integration-tests/run.sh --no-sdk` (building `xtool`, running `swift test`, Bats version smoke check, and `xtool new --skip-setup` scaffolding with zero Apple inputs).
+  - `.github/workflows/build.yml` runs on standard free GitHub-hosted `ubuntu-24.04`, `ubuntu-24.04-arm`, and `xcode-27` (for native macOS/iOS `XKit` builds).
+  - Full Xcode-SDK-backed Linux integration (`xtool sdk install --slim` + all Bats tests including `xtool dev build` and `llvm-objdump` `LC_BUILD_VERSION` verification) executes via the trusted two-job hosted workflow in `ios-linux/ios-linux-qualification` using encrypted ephemeral private GHCR handoff so no Apple SDK files are ever stored or exposed in public workflows or artifacts.
