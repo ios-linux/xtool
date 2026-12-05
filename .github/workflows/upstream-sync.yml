@@ -5,24 +5,29 @@ on:
     - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
+      maintained_branch:
+        description: "Target maintained branch to synchronize (default: main)"
+        type: string
+        default: main
       run_compatibility_check:
         description: "Run Linux compatibility check even when already up to date"
         type: boolean
         default: false
 
 concurrency:
-  group: upstream-sync-xtool
+  group: upstream-sync-xtool-${{ inputs.maintained_branch || 'main' }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+permissions: {}
 
 jobs:
   sync:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
     outputs:
       status: ${{ steps.sync.outputs.status }}
       has_changes: ${{ steps.sync.outputs.has_changes }}
@@ -34,6 +39,7 @@ jobs:
       - name: Checkout maintained branch
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.maintained_branch || 'main' }}
           fetch-depth: 0
           token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
 
@@ -42,7 +48,7 @@ jobs:
         env:
           UPSTREAM_REPO: xtool-org/xtool
           UPSTREAM_BRANCH: main
-          MAINTAINED_BRANCH: main
+          MAINTAINED_BRANCH: ${{ inputs.maintained_branch || 'main' }}
           SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/upstream-sync.py
@@ -59,7 +65,7 @@ jobs:
       - name: Checkout synced ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.sync.outputs.has_changes == 'true' && needs.sync.outputs.sync_branch || 'main' }}
+          ref: ${{ needs.sync.outputs.has_changes == 'true' && needs.sync.outputs.sync_branch || (inputs.maintained_branch || 'main') }}
 
       - name: Verify Swift package manifest and Linux build compatibility
         id: compat
