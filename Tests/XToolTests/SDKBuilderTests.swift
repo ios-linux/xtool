@@ -62,6 +62,46 @@ struct SDKBuilderTests {
             #expect(flags.allSatisfy { custom.contains($0) })
             #expect(selection.allSatisfy { !custom.contains($0) })
         }
+
+        let suffix = triple.contains("simulator") ? "iossim" : "ios"
+        let clangRes = fixture.output.appending(path: "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang")
+        let darwinRT = clangRes.appending(path: "lib/darwin")
+        try FileManager.default.createDirectory(at: darwinRT, withIntermediateDirectories: true)
+        try Data("!<arch>\n".utf8).write(to: darwinRT.appending(path: "libclang_rt.\(suffix).a"))
+
+        let withRT = try AppleBuildDestination.resolve(triple: triple, minimumOS: "16.0", darwinSDK: sdk)
+        #expect(withRT.clangResourceDirPath == clangRes.standardizedFileURL.path)
+        func argumentsWithRT(_ flags: [String] = []) -> [String] {
+            let request = OriginalHostCompiler.Request(
+                moduleName: "Host", executableName: "Host", destination: withRT,
+                configuration: .release, swiftSources: [fixture.root.appending(path: "Host.swift")],
+                extraSwiftFlags: flags, outputExecutableURL: fixture.root.appending(path: "Host")
+            )
+            return OriginalHostCompiler.buildSwiftcArguments(for: request, sdkRoot: fixture.root.path, objcObjects: [])
+        }
+        let rtArgs = argumentsWithRT()
+        let rtForwarded = zip(rtArgs, rtArgs.dropFirst()).filter { $0.0 == "-Xclang-linker" }.map { $0.1 }
+        #expect(rtForwarded == ["-isysroot", fixture.root.path, "-resource-dir", clangRes.standardizedFileURL.path])
+
+        for overrideFlags in [
+            ["-Xclang-linker", "-resource-dir", "-Xclang-linker", "/custom/clang"],
+            ["-Xclang-linker", "-resource-dir=/custom/clang"],
+        ] {
+            let overridden = argumentsWithRT(overrideFlags)
+            let overriddenForwarded = zip(overridden, overridden.dropFirst())
+                .filter { $0.0 == "-Xclang-linker" }
+                .map { $0.1 }
+            #expect(!overriddenForwarded.contains(clangRes.standardizedFileURL.path))
+        }
+
+        // Removing swift/clang runtime falls back to usr/lib/clang/<version>.
+        try FileManager.default.removeItem(at: darwinRT)
+        let versionedClang = fixture.output.appending(path: "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/17")
+        let versionedRT = versionedClang.appending(path: "lib/darwin")
+        try FileManager.default.createDirectory(at: versionedRT, withIntermediateDirectories: true)
+        try Data("!<arch>\n".utf8).write(to: versionedRT.appending(path: "libclang_rt.\(suffix).a"))
+        let fallbackRT = try AppleBuildDestination.resolve(triple: triple, minimumOS: "16.0", darwinSDK: sdk)
+        #expect(fallbackRT.clangResourceDirPath == versionedClang.standardizedFileURL.path)
     }
 
     @Test func originalHostUsesSlimSDKSwiftResources() async throws {
