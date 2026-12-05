@@ -66,6 +66,17 @@ public struct OriginalHostCompiler: Sendable {
         sdkRoot: String,
         objcObjects: [URL]
     ) -> [String] {
+        var args = baseCompilerFlags(for: request, sdkRoot: sdkRoot)
+        args += frameworkAndLinkerFlags(for: request, sdkRoot: sdkRoot)
+        args += request.extraSwiftFlags
+        args += request.extraLinkerFlags.flatMap { ["-Xlinker", $0] }
+        args += request.swiftSources.map(\.path)
+        args += objcObjects.map(\.path)
+        args += ["-o", request.outputExecutableURL.path]
+        return args
+    }
+
+    private static func baseCompilerFlags(for request: Request, sdkRoot: String) -> [String] {
         var args: [String] = [
             "-sdk", sdkRoot,
             "-target", request.destination.clangTriple,
@@ -73,45 +84,34 @@ public struct OriginalHostCompiler: Sendable {
             "-swift-version", request.swiftLanguageMode,
             "-parse-as-library",
         ]
-
-        switch request.configuration {
-        case .debug:
-            args += ["-Onone", "-g"]
-        case .release:
-            args += ["-O"]
-        }
-
+        args += request.configuration == .release ? ["-O"] : ["-Onone", "-g"]
         if let bridgingHeader = request.bridgingHeader {
             args += ["-import-objc-header", bridgingHeader.path]
         }
-
-        for define in request.swiftDefines {
-            args += ["-D", define]
-        }
-
-        let subFrameworks = URL(fileURLWithPath: sdkRoot)
-            .appendingPathComponent("System/Library/SubFrameworks")
+        args += request.swiftDefines.flatMap { ["-D", $0] }
+        let subFrameworks = URL(fileURLWithPath: sdkRoot).appendingPathComponent("System/Library/SubFrameworks")
         if subFrameworks.dirExists {
             args += ["-Xcc", "-iframework", "-Xcc", subFrameworks.path]
         }
+        return args
+    }
 
-        var frameworkSearchDirs: [String] = []
+    private static func frameworkAndLinkerFlags(for request: Request, sdkRoot: String) -> [String] {
+        var args: [String] = []
+        var frameworkSearchDirs: Set<String> = []
         for fw in request.frameworks {
             let parent = fw.frameworkURL.deletingLastPathComponent().path
-            if !frameworkSearchDirs.contains(parent) {
-                frameworkSearchDirs.append(parent)
+            if frameworkSearchDirs.insert(parent).inserted {
                 args += ["-F", parent]
             }
             args += ["-framework", fw.name]
         }
-
         if let toolsetBin = request.destination.toolsetBinPath {
             let lld = URL(fileURLWithPath: toolsetBin).appendingPathComponent("ld64.lld")
             if FileManager.default.fileExists(atPath: lld.path) {
                 args += ["-use-ld=\(lld.path)"]
             }
         }
-
         let sdkSwiftLib = URL(fileURLWithPath: sdkRoot).appendingPathComponent("usr/lib/swift")
         if sdkSwiftLib.dirExists {
             args += ["-L", sdkSwiftLib.path]
@@ -119,28 +119,10 @@ public struct OriginalHostCompiler: Sendable {
         if let platformSwiftLib = request.destination.swiftPlatformLibPath {
             args += ["-L", platformSwiftLib]
         }
-
-        for fwName in request.linkedFrameworks {
-            args += ["-framework", fwName]
-        }
-        for libName in request.linkedLibraries {
-            args += ["-l\(libName)"]
-        }
-
+        args += request.linkedFrameworks.flatMap { ["-framework", $0] }
+        args += request.linkedLibraries.map { "-l\($0)" }
         args += ["-Xlinker", "-rpath", "-Xlinker", "@executable_path/Frameworks"]
-
-        for archive in request.destination.availableSwiftCompatibilityArchives() {
-            args += ["-Xlinker", archive.path]
-        }
-
-        args += request.extraSwiftFlags
-        for flag in request.extraLinkerFlags {
-            args += ["-Xlinker", flag]
-        }
-
-        args += request.swiftSources.map(\.path)
-        args += objcObjects.map(\.path)
-        args += ["-o", request.outputExecutableURL.path]
+        args += request.destination.availableSwiftCompatibilityArchives().flatMap { ["-Xlinker", $0.path] }
         return args
     }
 

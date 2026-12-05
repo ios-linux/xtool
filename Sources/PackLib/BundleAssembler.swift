@@ -109,7 +109,8 @@ public struct BundleAssembler: Sendable {
 
     public init() {}
 
-    /// Inspects a framework binary's magic bytes to verify static archive vs dynamic Mach-O.
+    /// Inspects a framework binary's magic and Mach-O/FAT slice headers to distinguish
+    /// static archives (including universal FAT archives) from dynamic MH_DYLIB Mach-O binaries.
     public static func detectFrameworkLinkage(at frameworkURL: URL, name: String) throws -> DetectedFrameworkLinkage {
         let binaryURL = frameworkURL.appendingPathComponent(name)
         guard FileManager.default.fileExists(atPath: binaryURL.path) else {
@@ -117,25 +118,104 @@ public struct BundleAssembler: Sendable {
         }
         let handle = try FileHandle(forReadingFrom: binaryURL)
         defer { try? handle.close() }
-        guard let header = try handle.read(upToCount: 8), header.count >= 4 else {
+        guard let header = try handle.read(upToCount: 32), header.count >= 8 else {
             throw StringError("Framework binary '\(binaryURL.path)' is empty or truncated.")
         }
+        let sliceOffset = try resolveFatSliceOffsetIfNeeded(header: header, handle: handle, path: binaryURL.path)
+        try handle.seek(toOffset: sliceOffset)
+        guard let sliceHeader = try handle.read(upToCount: 32), sliceHeader.count >= 8 else {
+            throw StringError("Framework binary '\(binaryURL.path)' has a truncated slice header.")
+        }
+        return try classifySliceHeader(sliceHeader, path: binaryURL.path)
+    }
+
+    private static func resolveFatSliceOffsetIfNeeded(
+        header: Data,
+        handle: FileHandle,
+        path: String
+    ) throws -> UInt64 {
+        let beMagic = readUInt32BE(header, at: 0)
+        guard beMagic == 0xCAFEBABE || beMagic == 0xCAFEBABF else {
+            return 0
+        }
+        let isFat64 = beMagic == 0xCAFEBABF
+        let nfat = readUInt32BE(header, at: 4)
+        guard nfat > 0 else {
+            throw StringError("Universal framework binary '\(path)' contains zero slices.")
+        }
+        let entrySize = isFat64 ? 32 : 20
+        try handle.seek(toOffset: 8)
+        guard let table = try handle.read(upToCount: Int(nfat) * entrySize),
+              table.count >= entrySize else {
+            throw StringError("Universal framework binary '\(path)' has a truncated FAT header.")
+        }
+        let arm64CPUType: UInt32 = 0x0100000C
+        var fallbackOffset: UInt64?
+        for idx in 0..<Int(nfat) {
+            let base = idx * entrySize
+            let cpuType = readUInt32BE(table, at: base)
+            let offset: UInt64 = isFat64
+                ? readUInt64BE(table, at: base + 8)
+                : UInt64(readUInt32BE(table, at: base + 8))
+            if cpuType == arm64CPUType {
+                return offset
+            }
+            if fallbackOffset == nil {
+                fallbackOffset = offset
+            }
+        }
+        return fallbackOffset ?? 0
+    }
+
+    private static func classifySliceHeader(_ sliceHeader: Data, path: String) throws -> DetectedFrameworkLinkage {
         let archiveMagic = Data("!<arch>\n".utf8)
         let thinMagic = Data("!<thin>\n".utf8)
-        if header.starts(with: archiveMagic) || header.starts(with: thinMagic) {
+        if sliceHeader.starts(with: archiveMagic) || sliceHeader.starts(with: thinMagic) {
             return .static
         }
-        let magic = header.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        // Mach-O 64-bit little/big endian or FAT magic
-        let machOMagics: Set<UInt32> = [0xFEEDFACF, 0xCFFAEDFE, 0xCAFEBABE, 0xBEBAFECA]
-        guard machOMagics.contains(magic) else {
-            throw StringError("Framework binary '\(binaryURL.path)' has unrecognized binary magic.")
+        guard sliceHeader.count >= 32 else {
+            throw StringError("Framework Mach-O binary '\(path)' is shorter than a 64-bit Mach-O header.")
+        }
+        let magicBE = readUInt32BE(sliceHeader, at: 0)
+        let mhDylib: UInt32 = 6
+        let fileType: UInt32
+        if magicBE == 0xCFFAEDFE {
+            // 64-bit little-endian Mach-O: filetype is at byte offset 12 (little-endian).
+            fileType = readUInt32LE(sliceHeader, at: 12)
+        } else if magicBE == 0xFEEDFACF {
+            fileType = readUInt32BE(sliceHeader, at: 12)
+        } else {
+            throw StringError("Framework binary '\(path)' has unrecognized binary magic.")
+        }
+        guard fileType == mhDylib else {
+            throw StringError("Framework Mach-O binary '\(path)' has filetype \(fileType), expected MH_DYLIB (\(mhDylib)).")
         }
         return .dynamic
     }
 
+    private static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
+        (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+
+    private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func readUInt64BE(_ data: Data, at offset: Int) -> UInt64 {
+        (UInt64(readUInt32BE(data, at: offset)) << 32) | UInt64(readUInt32BE(data, at: offset + 4))
+    }
+
     public func assemble(_ request: Request) throws -> (appURL: URL, receipt: BuildReceipt) {
         let fm = FileManager.default
+        guard !request.product.isEmpty && !request.product.contains("/") && request.product != "." && request.product != ".." else {
+            throw StringError("Product name '\(request.product)' must be a single path component.")
+        }
         guard fm.fileExists(atPath: request.executableURL.path) else {
             throw StringError("Compiled host executable missing at '\(request.executableURL.path)'.")
         }
@@ -161,7 +241,11 @@ public struct BundleAssembler: Sendable {
             ))
         }
 
-        var stagedDestinations: Set<String> = []
+        var stagedDestinations: Set<String> = [
+            "info.plist",
+            request.executableName.lowercased(),
+            "frameworks",
+        ]
         var stagedCount = 0
         for item in request.resources {
             let copied = try stageResource(item, into: appURL, seen: &stagedDestinations)
@@ -200,6 +284,7 @@ public struct BundleAssembler: Sendable {
         let destFW = frameworksDir.appendingPathComponent("\(fw.name).framework", isDirectory: true)
         try? fm.removeItem(at: destFW)
         try fm.copyItem(at: fw.frameworkURL, to: destFW)
+        try Self.verifyNoEscapingSymlinks(inside: destFW, allowedRoot: destFW)
 
         let plistURL = destFW.appendingPathComponent("Info.plist")
         var info: [String: Any] = [:]
@@ -234,17 +319,41 @@ public struct BundleAssembler: Sendable {
         let cleaned = try Self.validateRelativeDestination(item.relativeDestination)
         let folded = cleaned.lowercased()
         guard seen.insert(folded).inserted else {
-            throw StringError("Resource destination collision at '\(cleaned)'.")
+            throw StringError("Resource destination collision or reserved path at '\(cleaned)'.")
         }
 
+        let resolvedRoot = appURL.resolvingSymlinksInPath().path
         let destURL = appURL.appendingPathComponent(cleaned).standardizedFileURL
-        let rootPrefix = appURL.standardizedFileURL.path + "/"
-        guard destURL.path.hasPrefix(rootPrefix) else {
+        try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let resolvedParent = destURL.deletingLastPathComponent().resolvingSymlinksInPath().path
+        guard resolvedParent == resolvedRoot || resolvedParent.hasPrefix(resolvedRoot + "/") else {
             throw StringError("Resource destination '\(item.relativeDestination)' escapes app bundle.")
         }
-        try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.copyItem(at: item.source, to: destURL)
+        try Self.verifyNoEscapingSymlinks(inside: destURL, allowedRoot: appURL)
         return true
+    }
+
+    private static func verifyNoEscapingSymlinks(inside target: URL, allowedRoot: URL) throws {
+        let fm = FileManager.default
+        let rootPath = allowedRoot.resolvingSymlinksInPath().path
+        let checkURL: (URL) throws -> Void = { candidate in
+            let resolved = candidate.resolvingSymlinksInPath().path
+            guard resolved == rootPath || resolved.hasPrefix(rootPath + "/") else {
+                throw StringError("Staged symlink '\(candidate.lastPathComponent)' escapes bundle root.")
+            }
+        }
+        try checkURL(target)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: target.path, isDirectory: &isDir), isDir.boolValue else { return }
+        if let enumerator = fm.enumerator(at: target, includingPropertiesForKeys: [.isSymbolicLinkKey]) {
+            for case let child as URL in enumerator {
+                let values = try child.resourceValues(forKeys: [.isSymbolicLinkKey])
+                if values.isSymbolicLink == true {
+                    try checkURL(child)
+                }
+            }
+        }
     }
 
     public static func validateRelativeDestination(_ path: String) throws -> String {

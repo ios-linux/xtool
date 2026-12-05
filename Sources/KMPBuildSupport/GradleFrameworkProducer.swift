@@ -73,7 +73,7 @@ public struct GradleFrameworkProducer: Sendable {
         }
         let frameworkURL = resolvePath(rawPath, relativeTo: workingDirectory)
         let detected = try verifyMaterializedFramework(at: frameworkURL, name: config.name, expected: config.linkage)
-        let resourcesURL = config.composeResourcesPath.map { resolvePath($0, relativeTo: workingDirectory) }
+        let resourcesURL = try validateComposeResources(config.composeResourcesPath, relativeTo: workingDirectory)
         return StagedFramework(
             name: config.name,
             frameworkURL: frameworkURL,
@@ -81,6 +81,15 @@ public struct GradleFrameworkProducer: Sendable {
             linkage: detected,
             composeResourcesURL: resourcesURL
         )
+    }
+
+    private func validateComposeResources(_ rawPath: String?, relativeTo base: URL) throws -> URL? {
+        guard let rawPath, !rawPath.isEmpty else { return nil }
+        let url = resolvePath(rawPath, relativeTo: base)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw StringError("Declared Compose resources path is missing at '\(url.path)'.")
+        }
+        return url
     }
 
     private func produceWithGradle(
@@ -136,7 +145,7 @@ public struct GradleFrameworkProducer: Sendable {
 
         // Validate materialized output even when Gradle exited 0 (catches silently skipped targets).
         let detected = try verifyMaterializedFramework(at: frameworkURL, name: config.name, expected: config.linkage)
-        let resourcesURL = config.composeResourcesPath.map { resolvePath($0, relativeTo: projectRoot) }
+        let resourcesURL = try validateComposeResources(config.composeResourcesPath, relativeTo: projectRoot)
         return StagedFramework(
             name: config.name,
             frameworkURL: frameworkURL,

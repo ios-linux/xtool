@@ -134,7 +134,11 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
         platform: Platform
     ) throws -> ResolvedSDKPaths {
         guard let darwinSDK else {
+            #if os(macOS)
+            return resolveMacOSHostSDKPaths(platform: platform)
+            #else
             return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftPlatformLib: nil)
+            #endif
         }
         let bundle = darwinSDK.bundle
         let manifestURL = bundle.appendingPathComponent("swift-sdk.json")
@@ -153,8 +157,7 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
             if let items = try? FileManager.default.contentsOfDirectory(at: sdksDir, includingPropertiesForKeys: nil) {
                 sdkRoot = items
                     .filter { $0.pathExtension == "sdk" }
-                    .sorted { $0.lastPathComponent > $1.lastPathComponent }
-                    .first
+                    .max { $0.lastPathComponent < $1.lastPathComponent }
             }
         }
 
@@ -174,4 +177,43 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
             swiftPlatformLib: swiftPlatformLib
         )
     }
+
+    #if os(macOS)
+    private static func resolveMacOSHostSDKPaths(platform: Platform) -> ResolvedSDKPaths {
+        let sdkName = platform.toolchainPlatformDir
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        proc.arguments = ["--sdk", sdkName, "--show-sdk-path"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else {
+                return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftPlatformLib: nil)
+            }
+            let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !out.isEmpty else {
+                return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftPlatformLib: nil)
+            }
+            let sdkURL = URL(fileURLWithPath: out, isDirectory: true)
+            let devDir = sdkURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+            let swiftLib = devDir
+                .appendingPathComponent("Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/\(sdkName)", isDirectory: true)
+            return ResolvedSDKPaths(
+                sdkRoot: sdkURL.dirExists ? sdkURL : nil,
+                toolsetBin: nil,
+                swiftPlatformLib: swiftLib.dirExists ? swiftLib : nil
+            )
+        } catch {
+            return ResolvedSDKPaths(sdkRoot: nil, toolsetBin: nil, swiftPlatformLib: nil)
+        }
+    }
+    #endif
 }

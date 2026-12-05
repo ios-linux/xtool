@@ -140,8 +140,11 @@ import Yams
     try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: tmp) }
 
-    // Create dummy Mach-O 64-bit little-endian magic (0xFEEDFACF -> CF FA ED FE) for dynamic framework & host exe.
-    let machOHeader = Data([0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01])
+    // Construct valid 32-byte 64-bit little-endian Mach-O MH_DYLIB header (magic=0xFEEDFACF, filetype=6).
+    var machOHeader = Data(count: 32)
+    machOHeader[0] = 0xCF; machOHeader[1] = 0xFA; machOHeader[2] = 0xED; machOHeader[3] = 0xFE
+    machOHeader[4] = 0x0C; machOHeader[7] = 0x01 // CPU_TYPE_ARM64
+    machOHeader[12] = 0x06 // MH_DYLIB
     let exeURL = tmp.appendingPathComponent("Parlor")
     try machOHeader.write(to: exeURL)
 
@@ -226,5 +229,26 @@ import Yams
     try Data("!<arch>\nfake-static-archive".utf8).write(to: fwURL.appendingPathComponent("Veyra"))
 
     let detected = try BundleAssembler.detectFrameworkLinkage(at: fwURL, name: "Veyra")
+    #expect(detected == .static)
+}
+
+@Test func bundleAssemblerDetectsUniversalFatStaticArchiveFramework() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("xtool-fat-static-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+
+    let fwURL = tmp.appendingPathComponent("UniversalStatic.framework", isDirectory: true)
+    try fm.createDirectory(at: fwURL, withIntermediateDirectories: true)
+    // FAT_MAGIC (0xCAFEBABE), 1 slice (arm64 = 0x0100000C) at offset 64 containing "!<arch>\n".
+    var fat = Data(count: 80)
+    fat[0] = 0xCA; fat[1] = 0xFE; fat[2] = 0xBA; fat[3] = 0xBE
+    fat[7] = 0x01 // nfat_arch = 1
+    fat[8] = 0x01; fat[11] = 0x0C // CPU_TYPE_ARM64
+    fat[19] = 64 // offset = 64
+    fat.replaceSubrange(64..<72, with: Data("!<arch>\n".utf8))
+    try fat.write(to: fwURL.appendingPathComponent("UniversalStatic"))
+
+    let detected = try BundleAssembler.detectFrameworkLinkage(at: fwURL, name: "UniversalStatic")
     #expect(detected == .static)
 }

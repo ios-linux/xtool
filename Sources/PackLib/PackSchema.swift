@@ -218,22 +218,27 @@ public struct PackSchema: Sendable {
     }
 
     private static func validateV2(_ base: PackSchemaBase) throws {
-        guard let product = base.product, !product.isEmpty else {
-            throw StringError("xtool.yml (v2): 'product' is required.")
+        guard let product = base.product, isSafeSingleComponent(product) else {
+            throw StringError("xtool.yml (v2): 'product' must be a single non-empty path component.")
         }
         guard let host = base.host else {
             throw StringError("xtool.yml (v2): 'host' configuration is required to compile the original host.")
         }
-        let hasProject = host.project.map { !$0.isEmpty } ?? false
-        let hasSources = !(host.sources ?? []).isEmpty
-        guard hasProject || hasSources else {
-            throw StringError("xtool.yml (v2): 'host' must specify either 'project' or non-empty 'sources'.")
+        if let execName = host.executableName, !isSafeSingleComponent(execName) {
+            throw StringError("xtool.yml (v2): 'host.executableName' must be a single path component.")
+        }
+        let sources = host.sources ?? []
+        guard !sources.isEmpty else {
+            throw StringError("xtool.yml (v2): 'host.sources' must list the original application source files.")
+        }
+        guard sources.contains(where: { $0.lowercased().hasSuffix(".swift") }) else {
+            throw StringError("xtool.yml (v2): 'host.sources' must include at least one Swift source file.")
         }
 
         var seenFrameworks: Set<String> = []
         for fw in base.frameworks ?? [] {
-            guard !fw.name.isEmpty else {
-                throw StringError("xtool.yml (v2): framework 'name' must not be empty.")
+            guard isSafeSingleComponent(fw.name) else {
+                throw StringError("xtool.yml (v2): framework 'name' must be a single non-empty path component.")
             }
             guard seenFrameworks.insert(fw.name.lowercased()).inserted else {
                 throw StringError("xtool.yml (v2): duplicate framework entry '\(fw.name)'.")
@@ -249,6 +254,10 @@ public struct PackSchema: Sendable {
         for mapping in base.resourceMappings ?? [] {
             _ = try BundleAssembler.validateRelativeDestination(mapping.destination)
         }
+    }
+
+    private static func isSafeSingleComponent(_ value: String) -> Bool {
+        !value.isEmpty && value != "." && value != ".." && !value.contains("/") && !value.contains("\\")
     }
 
     // swiftlint:disable:next force_try
