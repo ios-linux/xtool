@@ -150,10 +150,10 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
             .flatMap { try? JSONDecoder().decode(SwiftSDKManifest.self, from: $0) }
         let entry = manifest?.targetTriples[sdkKey]
         let manifestSDK = entry?.sdkRootPath.map {
-            URL(fileURLWithPath: $0, relativeTo: bundle).standardizedFileURL
+            bundle.appendingPathComponent($0, isDirectory: true).standardizedFileURL
         }
         let manifestResources = entry?.swiftResourcesPath.map {
-            URL(fileURLWithPath: $0, relativeTo: bundle).standardizedFileURL
+            bundle.appendingPathComponent($0, isDirectory: true).standardizedFileURL
         }
         var sdkRoot = manifestSDK.flatMap { $0.dirExists ? $0 : nil }
         var swiftResources = manifestResources.flatMap { $0.dirExists ? $0 : nil }
