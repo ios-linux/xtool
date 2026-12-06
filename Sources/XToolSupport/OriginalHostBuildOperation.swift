@@ -76,10 +76,10 @@ struct OriginalHostBuildOperation: Sendable {
         d.out.print("Compiling original host '\(moduleName)' for \(destination.clangTriple)...")
         let compiler = OriginalHostCompiler()
         let bridgingHeader = host.bridgingHeader.map { resolveURL($0, relativeTo: workingDir) }
-        let symbolTool = host.emitDSYM == true && configuration == .release
-            ? ReleaseSymbols.tool(for: destination) : nil
-        if host.emitDSYM == true && configuration == .release && symbolTool == nil {
-            d.out.print("Skipping release dSYM because dsymutil was not found.")
+        let emitSymbols = Self.shouldEmitDSYM(emitDSYM: host.emitDSYM, configuration: configuration)
+        let symbolTool = emitSymbols ? ReleaseSymbols.tool(for: destination) : nil
+        if emitSymbols && symbolTool == nil {
+            d.out.print("Skipping dSYM generation because dsymutil was not found.")
         }
         var request = OriginalHostCompiler.Request(
             moduleName: moduleName,
@@ -224,7 +224,11 @@ struct OriginalHostBuildOperation: Sendable {
         }
         for fw in stagedFrameworks {
             if let composeRes = fw.composeResourcesURL {
-                copies.append(.init(source: composeRes, relativeDestination: "compose-resources"))
+                copies.append(.init(
+                    source: composeRes,
+                    relativeDestination: "compose-resources",
+                    mergeDirectory: true
+                ))
             }
         }
         for mapping in schema.resourceMappings ?? [] {
@@ -265,6 +269,14 @@ struct OriginalHostBuildOperation: Sendable {
             deep: true,
             progress: { _ in }
         )
+    }
+
+    package static func shouldEmitDSYM(
+        emitDSYM: Bool?,
+        configuration: BuildConfiguration
+    ) -> Bool {
+        _ = configuration
+        return emitDSYM == true
     }
 
     private func writeReceipt(_ receipt: BuildReceipt, to url: URL) throws {

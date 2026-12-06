@@ -27,6 +27,24 @@ public struct Certificate: Codable, Sendable {
         try self.init(raw: .init(derEncoded: DER.parse(Array(data))))
     }
 
+    /// Parses either a raw DER certificate or a PEM-encoded `CERTIFICATE` block.
+    public init(pemOrDER data: Data) throws {
+        if let pem = String(data: data, encoding: .utf8),
+           let beginRange = pem.range(of: "-----BEGIN CERTIFICATE-----"),
+           let endRange = pem.range(of: "-----END CERTIFICATE-----"),
+           beginRange.upperBound < endRange.lowerBound {
+            let body = pem[beginRange.upperBound..<endRange.lowerBound]
+                .components(separatedBy: .whitespacesAndNewlines)
+                .joined()
+            guard let decoded = Data(base64Encoded: body), !decoded.isEmpty else {
+                throw Error.invalidCertificate
+            }
+            try self.init(data: decoded)
+            return
+        }
+        try self.init(data: data)
+    }
+
     public init(contentsOf url: URL) throws {
         try self.init(data: Data(contentsOf: url))
     }

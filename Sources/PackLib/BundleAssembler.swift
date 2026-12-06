@@ -35,11 +35,18 @@ public struct BundleResourceCopy: Sendable, Codable, Equatable {
     public let source: URL
     public let relativeDestination: String
     public let optional: Bool
+    public let mergeDirectory: Bool
 
-    public init(source: URL, relativeDestination: String, optional: Bool = false) {
+    public init(
+        source: URL,
+        relativeDestination: String,
+        optional: Bool = false,
+        mergeDirectory: Bool = false
+    ) {
         self.source = source
         self.relativeDestination = relativeDestination
         self.optional = optional
+        self.mergeDirectory = mergeDirectory
     }
 }
 
@@ -392,9 +399,15 @@ public struct BundleAssembler: Sendable {
             request.executableName.lowercased(),
             "frameworks",
         ]
+        var mergedDirectories: Set<String> = []
         var stagedCount = 0
         for item in request.resources {
-            let copied = try stageResource(item, into: appURL, seen: &stagedDestinations)
+            let copied = try stageResource(
+                item,
+                into: appURL,
+                seen: &stagedDestinations,
+                mergedDirectories: &mergedDirectories
+            )
             if copied { stagedCount += 1 }
         }
 
@@ -451,26 +464,49 @@ public struct BundleAssembler: Sendable {
         let encoded = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         try encoded.write(to: plistURL)
     }
+}
 
+extension BundleAssembler {
     private func stageResource(
         _ item: BundleResourceCopy,
         into appURL: URL,
-        seen: inout Set<String>
+        seen: inout Set<String>,
+        mergedDirectories: inout Set<String>
     ) throws -> Bool {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: item.source.path) else {
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: item.source.path, isDirectory: &isDir) else {
             if item.optional { return false }
             throw StringError("Required resource not found at '\(item.source.path)'.")
         }
         let cleaned = try Self.validateRelativeDestination(item.relativeDestination)
         let folded = cleaned.lowercased()
-        guard !seen.contains(where: { folded.hasPrefix($0 + "/") || $0.hasPrefix(folded + "/") }),
-              seen.insert(folded).inserted else {
+        let resolvedRoot = appURL.resolvingSymlinksInPath().path
+        let destURL = appURL.appendingPathComponent(cleaned).standardizedFileURL
+
+        if item.mergeDirectory && isDir.boolValue {
+            return try mergeDirectoryResource(
+                source: item.source,
+                cleaned: cleaned,
+                folded: folded,
+                destURL: destURL,
+                appURL: appURL,
+                resolvedRoot: resolvedRoot,
+                seen: &seen,
+                mergedDirectories: &mergedDirectories
+            )
+        }
+
+        let conflictsSeen = seen.contains {
+            $0 == folded || folded.hasPrefix($0 + "/") || $0.hasPrefix(folded + "/")
+        }
+        let conflictsMerged = mergedDirectories.contains {
+            $0 == folded || folded.hasPrefix($0 + "/") || $0.hasPrefix(folded + "/")
+        }
+        guard !conflictsSeen, !conflictsMerged, seen.insert(folded).inserted else {
             throw StringError("Resource destination collision or reserved path at '\(cleaned)'.")
         }
 
-        let resolvedRoot = appURL.resolvingSymlinksInPath().path
-        let destURL = appURL.appendingPathComponent(cleaned).standardizedFileURL
         try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let resolvedParent = destURL.deletingLastPathComponent().resolvingSymlinksInPath().path
         guard resolvedParent == resolvedRoot || resolvedParent.hasPrefix(resolvedRoot + "/") else {
@@ -478,6 +514,64 @@ public struct BundleAssembler: Sendable {
         }
         try fm.copyItem(at: item.source, to: destURL)
         try Self.verifyNoEscapingSymlinks(inside: destURL, allowedRoot: appURL)
+        return true
+    }
+
+    // swiftlint:disable:next function_parameter_count
+    private func mergeDirectoryResource(
+        source: URL,
+        cleaned: String,
+        folded: String,
+        destURL: URL,
+        appURL: URL,
+        resolvedRoot: String,
+        seen: inout Set<String>,
+        mergedDirectories: inout Set<String>
+    ) throws -> Bool {
+        let fm = FileManager.default
+        let blocksAncestorOrSelf = seen.contains { $0 == folded || folded.hasPrefix($0 + "/") }
+        let blocksUnmergedChild = !mergedDirectories.contains(folded)
+            && seen.contains { $0.hasPrefix(folded + "/") }
+        let blocksNestedMerged = mergedDirectories.contains {
+            $0 != folded && (folded.hasPrefix($0 + "/") || $0.hasPrefix(folded + "/"))
+        }
+        guard !blocksAncestorOrSelf, !blocksUnmergedChild, !blocksNestedMerged else {
+            throw StringError("Resource destination collision or reserved path at '\(cleaned)'.")
+        }
+
+        try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
+        let resolvedDest = destURL.resolvingSymlinksInPath().path
+        guard resolvedDest == resolvedRoot || resolvedDest.hasPrefix(resolvedRoot + "/") else {
+            throw StringError("Resource destination '\(cleaned)' escapes app bundle.")
+        }
+        mergedDirectories.insert(folded)
+
+        let sourcePath = source.standardizedFileURL.path
+        let prefix = sourcePath.hasSuffix("/") ? sourcePath : sourcePath + "/"
+        guard let enumerator = fm.enumerator(
+            at: source,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+        ) else {
+            return true
+        }
+        for case let child as URL in enumerator {
+            let values = try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            let childPath = child.standardizedFileURL.path
+            guard childPath.hasPrefix(prefix) else { continue }
+            let relChild = String(childPath.dropFirst(prefix.count))
+            let targetURL = destURL.appendingPathComponent(relChild).standardizedFileURL
+            if values.isDirectory == true && values.isSymbolicLink != true {
+                try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
+                continue
+            }
+            let childFolded = "\(folded)/\(relChild.lowercased())"
+            guard seen.insert(childFolded).inserted else {
+                throw StringError("Resource destination collision at '\(cleaned)/\(relChild)'.")
+            }
+            try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: child, to: targetURL)
+            try Self.verifyNoEscapingSymlinks(inside: targetURL, allowedRoot: appURL)
+        }
         return true
     }
 

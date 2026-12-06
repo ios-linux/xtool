@@ -1,8 +1,12 @@
+import Crypto
 import Foundation
 import Testing
+import X509
+import XKit
 import Yams
 @testable import KMPBuildSupport
 @testable import PackLib
+@testable import XToolSupport
 
 @Test func appleBuildDestinationDistinguishesSimulatorAndDeviceArm64() throws {
     let sim = try AppleBuildDestination.resolve(triple: "arm64-apple-ios-simulator", minimumOS: "16.0")
@@ -382,4 +386,153 @@ import Yams
     let host = try #require(schema.host)
     #expect(host.effectiveSwiftDefines(for: .debug) == ["SHARED_FLAG", "DEBUG"])
     #expect(host.effectiveSwiftDefines(for: .release) == ["SHARED_FLAG", "RELEASE_BUILD"])
+}
+
+@Test func bundleAssemblerMergesComposeResourceDirectoriesAndRejectsFileCollisions() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("xtool-merge-res-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+
+    var machOHeader = Data(count: 32)
+    machOHeader[0] = 0xCF; machOHeader[1] = 0xFA; machOHeader[2] = 0xED; machOHeader[3] = 0xFE
+    machOHeader[4] = 0x0C; machOHeader[7] = 0x01
+    machOHeader[12] = 0x02
+    let exeURL = tmp.appendingPathComponent("MultiFW")
+    try machOHeader.write(to: exeURL)
+
+    let resA = tmp.appendingPathComponent("resA/composeResources/modA", isDirectory: true)
+    let resB = tmp.appendingPathComponent("resB/composeResources/modB", isDirectory: true)
+    try fm.createDirectory(at: resA, withIntermediateDirectories: true)
+    try fm.createDirectory(at: resB, withIntermediateDirectories: true)
+    try Data("a".utf8).write(to: resA.appendingPathComponent("strings.xml"))
+    try Data("b".utf8).write(to: resB.appendingPathComponent("icons.bin"))
+
+    let destination = try AppleBuildDestination.resolve(triple: "arm64-apple-ios-simulator", minimumOS: "16.0")
+    let assembler = BundleAssembler()
+    let (appURL, receipt) = try assembler.assemble(.init(
+        product: "MultiFW",
+        executableName: "MultiFW",
+        bundleID: "org.ioslinuxqualification.multifw",
+        destination: destination,
+        executableURL: exeURL,
+        hostSourcePaths: ["App.swift"],
+        frameworks: [],
+        resources: [
+            .init(
+                source: tmp.appendingPathComponent("resA", isDirectory: true),
+                relativeDestination: "compose-resources",
+                mergeDirectory: true
+            ),
+            .init(
+                source: tmp.appendingPathComponent("resB", isDirectory: true),
+                relativeDestination: "compose-resources",
+                mergeDirectory: true
+            ),
+        ],
+        outputParentDir: tmp.appendingPathComponent("out", isDirectory: true)
+    ))
+    #expect(receipt.stagedResourceCount == 2)
+    #expect(fm.fileExists(atPath: appURL.appendingPathComponent("compose-resources/composeResources/modA/strings.xml").path))
+    #expect(fm.fileExists(atPath: appURL.appendingPathComponent("compose-resources/composeResources/modB/icons.bin").path))
+
+    // Duplicate file across two merged directories must still fail closed.
+    let dupDir = tmp.appendingPathComponent("resC/composeResources/modA", isDirectory: true)
+    try fm.createDirectory(at: dupDir, withIntermediateDirectories: true)
+    try Data("dup".utf8).write(to: dupDir.appendingPathComponent("strings.xml"))
+    #expect(throws: Error.self) {
+        _ = try assembler.assemble(.init(
+            product: "MultiFW",
+            executableName: "MultiFW",
+            bundleID: "org.ioslinuxqualification.multifw",
+            destination: destination,
+            executableURL: exeURL,
+            hostSourcePaths: ["App.swift"],
+            frameworks: [],
+            resources: [
+                .init(
+                    source: tmp.appendingPathComponent("resA", isDirectory: true),
+                    relativeDestination: "compose-resources",
+                    mergeDirectory: true
+                ),
+                .init(
+                    source: tmp.appendingPathComponent("resC", isDirectory: true),
+                    relativeDestination: "compose-resources",
+                    mergeDirectory: true
+                ),
+            ],
+            outputParentDir: tmp.appendingPathComponent("out-dup", isDirectory: true)
+        ))
+    }
+}
+
+@Test func originalHostEmitDSYMHonorsExplicitFlagInDebugAndRelease() {
+    #expect(OriginalHostBuildOperation.shouldEmitDSYM(emitDSYM: true, configuration: .debug))
+    #expect(OriginalHostBuildOperation.shouldEmitDSYM(emitDSYM: true, configuration: .release))
+    #expect(!OriginalHostBuildOperation.shouldEmitDSYM(emitDSYM: false, configuration: .release))
+    #expect(!OriginalHostBuildOperation.shouldEmitDSYM(emitDSYM: nil, configuration: .release))
+}
+
+@Test func offlineSigningValidatesOptionsAndParsesPEMCertificate() throws {
+    #expect(
+        try OfflineSigningOptions.resolve(
+            sign: false,
+            certPath: nil,
+            keyPath: nil,
+            provisioningProfilePath: nil,
+            entitlementsPath: nil
+        ) == nil
+    )
+    #expect(throws: Error.self) {
+        _ = try OfflineSigningOptions.resolve(
+            sign: true,
+            certPath: "cert.pem",
+            keyPath: "key.pem",
+            provisioningProfilePath: nil,
+            entitlementsPath: nil
+        )
+    }
+    #expect(throws: Error.self) {
+        _ = try OfflineSigningOptions.resolve(
+            sign: false,
+            certPath: "cert.pem",
+            keyPath: nil,
+            provisioningProfilePath: nil,
+            entitlementsPath: nil
+        )
+    }
+    let resolved = try #require(
+        try OfflineSigningOptions.resolve(
+            sign: false,
+            certPath: "cert.pem",
+            keyPath: "key.pem",
+            provisioningProfilePath: "app.mobileprovision",
+            entitlementsPath: nil
+        )
+    )
+    #expect(resolved.certPath == "cert.pem")
+    #expect(resolved.keyPath == "key.pem")
+    #expect(resolved.provisioningProfilePath == "app.mobileprovision")
+
+    let key = P256.Signing.PrivateKey()
+    let name = try DistinguishedName { CommonName("xtool offline signing test") }
+    let now = Date()
+    let rawCert = try X509.Certificate(
+        version: .v3,
+        serialNumber: .init(bytes: [0x01, 0x02, 0x03]),
+        publicKey: .init(key.publicKey),
+        notValidBefore: now,
+        notValidAfter: now + 3600,
+        issuer: name,
+        subject: name,
+        signatureAlgorithm: .ecdsaWithSHA256,
+        extensions: .init(),
+        issuerPrivateKey: .init(key)
+    )
+    let der = try XKit.Certificate(raw: rawCert).data()
+    let pem = "-----BEGIN CERTIFICATE-----\n\(der.base64EncodedString())\n-----END CERTIFICATE-----\n"
+    let parsedFromPEM = try XKit.Certificate(pemOrDER: Data(pem.utf8))
+    let parsedFromDER = try XKit.Certificate(pemOrDER: der)
+    #expect(try parsedFromPEM.data() == der)
+    #expect(try parsedFromDER.data() == der)
 }
