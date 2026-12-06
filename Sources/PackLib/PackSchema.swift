@@ -273,8 +273,12 @@ public struct PackSchema: Sendable {
         guard !sources.isEmpty else {
             throw StringError("xtool.yml (v2): 'host.sources' must list the original application source files.")
         }
-        guard sources.contains(where: { $0.lowercased().hasSuffix(".swift") }) else {
-            throw StringError("xtool.yml (v2): 'host.sources' must include at least one Swift source file.")
+        let supportedExtensions = [".swift", ".m", ".mm", ".c"]
+        guard sources.contains(where: { src in
+            let lowered = src.lowercased()
+            return supportedExtensions.contains { lowered.hasSuffix($0) }
+        }) else {
+            throw StringError("xtool.yml (v2): 'host.sources' must include at least one Swift or Objective-C/C source file.")
         }
 
         try validateFrameworks(base.frameworks ?? [])
