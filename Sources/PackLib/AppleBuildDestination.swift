@@ -217,7 +217,7 @@ public struct AppleBuildDestination: Sendable, Codable, Equatable {
         )
     }
 
-    private static func resolveClangResourceDir(
+    static func resolveClangResourceDir(
         bundle: URL,
         swiftResources: URL?,
         platform: Platform
