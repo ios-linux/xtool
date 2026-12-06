@@ -335,3 +335,51 @@ import Yams
     try fm.createSymbolicLink(at: nested.appendingPathComponent("alias"), withDestinationURL: outside)
     #expect(throws: Error.self) { try entries("generated") }
 }
+
+@Test func gradleFrameworkProducerExpandsDestinationAndConfigurationTemplates() throws {
+    let sim = try AppleBuildDestination.resolve(triple: "arm64-apple-ios-simulator", minimumOS: "16.0")
+    let dev = try AppleBuildDestination.resolve(triple: "arm64-apple-ios", minimumOS: "16.0")
+
+    let taskTemplate = ":composeApp:{gradleTarget}AggregateResources"
+    let pathTemplate = "composeApp/build/kotlin-multiplatform-resources/aggregated-resources/{gradleTarget}"
+    let customTemplate = ":shared:link{Configuration}Framework{GradleTarget}:{konanTarget}:{configuration}"
+
+    #expect(
+        GradleFrameworkProducer.expandTemplate(taskTemplate, destination: sim, configuration: .debug)
+            == ":composeApp:iosSimulatorArm64AggregateResources"
+    )
+    #expect(
+        GradleFrameworkProducer.expandTemplate(taskTemplate, destination: dev, configuration: .release)
+            == ":composeApp:iosArm64AggregateResources"
+    )
+    #expect(
+        GradleFrameworkProducer.expandTemplate(pathTemplate, destination: dev, configuration: .release)
+            == "composeApp/build/kotlin-multiplatform-resources/aggregated-resources/iosArm64"
+    )
+    #expect(
+        GradleFrameworkProducer.expandTemplate(customTemplate, destination: dev, configuration: .release)
+            == ":shared:linkReleaseFrameworkIosArm64:ios_arm64:release"
+    )
+    #expect(
+        GradleFrameworkProducer.expandTemplate("literal/path/unchanged", destination: dev, configuration: .release)
+            == "literal/path/unchanged"
+    )
+}
+
+@Test func originalHostEffectiveSwiftDefinesScopeByConfiguration() throws {
+    let yaml = """
+    version: 2
+    product: DualConfigApp
+    bundleID: org.ioslinuxqualification.dual
+    host:
+      sources: [App.swift]
+      swiftDefines: [SHARED_FLAG]
+      debugSwiftDefines: [DEBUG, SHARED_FLAG]
+      releaseSwiftDefines: [RELEASE_BUILD]
+    """
+    let base = try YAMLDecoder().decode(PackSchemaBase.self, from: Data(yaml.utf8))
+    let schema = try PackSchema(validating: base)
+    let host = try #require(schema.host)
+    #expect(host.effectiveSwiftDefines(for: .debug) == ["SHARED_FLAG", "DEBUG"])
+    #expect(host.effectiveSwiftDefines(for: .release) == ["SHARED_FLAG", "RELEASE_BUILD"])
+}

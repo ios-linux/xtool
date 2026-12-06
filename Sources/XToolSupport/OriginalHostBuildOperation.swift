@@ -91,7 +91,7 @@ struct OriginalHostBuildOperation: Sendable {
             bridgingHeader: bridgingHeader,
             frameworks: stagedFrameworks,
             swiftLanguageMode: host.swiftLanguageMode ?? "5",
-            swiftDefines: host.swiftDefines ?? [],
+            swiftDefines: host.effectiveSwiftDefines(for: configuration),
             linkedFrameworks: host.linkedFrameworks ?? [],
             linkedLibraries: host.linkedLibraries ?? [],
             extraSwiftFlags: host.extraSwiftFlags ?? [],
