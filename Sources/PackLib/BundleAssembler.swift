@@ -1,5 +1,29 @@
 import Foundation
 import XUtils
+import Yams
+
+/// Extracts `targets.<target>.info.properties` from an XcodeGen YAML specification.
+public enum XcodeGenInfoExtractor {
+    public static func extract(specURL: URL, target: String) throws -> [String: PlistValue] {
+        let yaml = try String(contentsOf: specURL, encoding: .utf8)
+        guard let root = try Yams.load(yaml: yaml) as? [String: Any] else {
+            throw StringError("XcodeGen spec at '\(specURL.path)' must be a YAML mapping.")
+        }
+        guard let targets = root["targets"] as? [String: Any],
+              let targetDef = targets[target] as? [String: Any] else {
+            throw StringError("XcodeGen spec at '\(specURL.path)' does not define target '\(target)'.")
+        }
+        guard let info = targetDef["info"] as? [String: Any],
+              let properties = info["properties"] as? [String: Any] else {
+            throw StringError("XcodeGen target '\(target)' in '\(specURL.path)' does not define 'info.properties'.")
+        }
+        var result: [String: PlistValue] = [:]
+        for (key, value) in properties {
+            result[key] = try PlistValue(yamlObject: value)
+        }
+        return result
+    }
+}
 
 /// Linkage classification verified from actual framework binary headers, never assumed.
 public enum DetectedFrameworkLinkage: String, Sendable, Codable, Equatable {
@@ -128,6 +152,9 @@ public struct BundleAssembler: Sendable {
         public let destination: AppleBuildDestination
         public let executableURL: URL
         public let hostInfoPlistURL: URL?
+        public let hostInfoBase: [String: PlistValue]?
+        public let infoDefaults: [String: PlistValue]
+        public let infoOverrides: [String: PlistValue]
         public let hostSourcePaths: [String]
         public let frameworks: [StagedFramework]
         public let assetInfoURL: URL?
@@ -144,6 +171,9 @@ public struct BundleAssembler: Sendable {
             destination: AppleBuildDestination,
             executableURL: URL,
             hostInfoPlistURL: URL? = nil,
+            hostInfoBase: [String: PlistValue]? = nil,
+            infoDefaults: [String: PlistValue] = [:],
+            infoOverrides: [String: PlistValue] = [:],
             hostSourcePaths: [String] = [],
             frameworks: [StagedFramework] = [],
             resources: [BundleResourceCopy] = [],
@@ -159,6 +189,9 @@ public struct BundleAssembler: Sendable {
             self.destination = destination
             self.executableURL = executableURL
             self.hostInfoPlistURL = hostInfoPlistURL
+            self.hostInfoBase = hostInfoBase
+            self.infoDefaults = infoDefaults
+            self.infoOverrides = infoOverrides
             self.hostSourcePaths = hostSourcePaths
             self.frameworks = frameworks
             self.assetInfoURL = assetInfoURL
@@ -624,23 +657,35 @@ extension BundleAssembler {
             "UIDeviceFamily": [1, 2],
         ]
 
+        let vars: [String: String] = [
+            "PRODUCT_NAME": request.product,
+            "EXECUTABLE_NAME": request.executableName,
+            "PRODUCT_BUNDLE_IDENTIFIER": request.bundleID,
+            "DEVELOPMENT_LANGUAGE": "en",
+            "MARKETING_VERSION": request.marketingVersion,
+            "CURRENT_PROJECT_VERSION": request.buildVersion,
+            "PRODUCT_BUNDLE_PACKAGE_TYPE": "APPL",
+        ]
+
         if let hostPlistURL = request.hostInfoPlistURL {
             let data = try Data(contentsOf: hostPlistURL)
             guard let raw = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
                 throw StringError("Host Info.plist at '\(hostPlistURL.path)' is not a dictionary.")
             }
-            let vars: [String: String] = [
-                "PRODUCT_NAME": request.product,
-                "EXECUTABLE_NAME": request.executableName,
-                "PRODUCT_BUNDLE_IDENTIFIER": request.bundleID,
-                "DEVELOPMENT_LANGUAGE": "en",
-                "MARKETING_VERSION": request.marketingVersion,
-                "CURRENT_PROJECT_VERSION": request.buildVersion,
-                "PRODUCT_BUNDLE_PACKAGE_TYPE": "APPL",
-            ]
             for (key, value) in raw {
                 info[key] = Self.expandXcodeVariables(value, variables: vars)
             }
+        } else if let hostInfoBase = request.hostInfoBase {
+            for (key, value) in hostInfoBase {
+                info[key] = Self.expandXcodeVariables(value.toPropertyListObject(), variables: vars)
+            }
+        }
+
+        for (key, value) in request.infoDefaults where info[key] == nil {
+            info[key] = Self.expandXcodeVariables(value.toPropertyListObject(), variables: vars)
+        }
+        for (key, value) in request.infoOverrides {
+            info[key] = Self.expandXcodeVariables(value.toPropertyListObject(), variables: vars)
         }
 
         if info["UILaunchScreen"] == nil, info["UILaunchStoryboardName"] == nil {
@@ -692,5 +737,38 @@ extension BundleAssembler {
             return dict.mapValues { expandXcodeVariables($0, variables: variables) }
         }
         return value
+    }
+
+    /// Merges optional base entitlements plist with `entitlementsOverrides` and
+    /// simulator-only `simulatorEntitlementsOverrides`. Simulator overrides are
+    /// strictly ignored when `isSimulator == false` so fake simulator team prefixes
+    /// never leak into physical-device builds.
+    public static func resolveEntitlementsData(
+        entitlementsURL: URL?,
+        overrides: [String: PlistValue]? = nil,
+        simulatorOverrides: [String: PlistValue]? = nil,
+        isSimulator: Bool
+    ) throws -> Data? {
+        let effectiveGeneral = overrides ?? [:]
+        let effectiveSim = isSimulator ? (simulatorOverrides ?? [:]) : [:]
+        if entitlementsURL == nil && effectiveGeneral.isEmpty && effectiveSim.isEmpty {
+            return nil
+        }
+
+        var merged: [String: Any] = [:]
+        if let entitlementsURL {
+            let data = try Data(contentsOf: entitlementsURL)
+            guard let parsed = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                throw StringError("Entitlements plist at '\(entitlementsURL.path)' is not a dictionary.")
+            }
+            merged = parsed
+        }
+        for (key, value) in effectiveGeneral {
+            merged[key] = value.toPropertyListObject()
+        }
+        for (key, value) in effectiveSim {
+            merged[key] = value.toPropertyListObject()
+        }
+        return try PropertyListSerialization.data(fromPropertyList: merged, format: .xml, options: 0)
     }
 }
