@@ -180,9 +180,40 @@ struct DevBuildCommand: AsyncParsableCommand {
         help: "Stop after producing the KMP/Kotlin framework (xtool.yml v2)"
     ) var frameworkOnly = false
 
+    @Option(
+        name: .long,
+        help: "DER or PEM signing certificate for non-interactive CI signing"
+    ) var signingCert: String?
+
+    @Option(
+        name: .long,
+        help: "PEM private key for non-interactive CI signing"
+    ) var signingKey: String?
+
+    @Option(
+        name: .long,
+        help: "Provisioning profile (.mobileprovision) to embed during non-interactive signing"
+    ) var provisioningProfile: String?
+
+    @Option(
+        name: .long,
+        help: "Optional XML entitlements plist for non-interactive signing"
+    ) var signingEntitlements: String?
+
     func run() async throws {
         if frameworkOnly && ipa {
             throw Console.Error("`--framework-only` cannot be combined with `--ipa`.")
+        }
+
+        let offlineSigning = try OfflineSigningOptions.resolve(
+            sign: sign,
+            certPath: signingCert,
+            keyPath: signingKey,
+            provisioningProfilePath: provisioningProfile,
+            entitlementsPath: signingEntitlements
+        )
+        if frameworkOnly && (sign || offlineSigning != nil) {
+            throw Console.Error("`--framework-only` cannot be combined with signing options.")
         }
 
         let signingAuthToken: AuthToken?
@@ -203,45 +234,54 @@ struct DevBuildCommand: AsyncParsableCommand {
         ).run()
 
         if let signingAuthToken {
-            let installDelegate = XToolInstallerDelegate()
-            let installer = IntegratedInstaller(
-                auth: signingAuthToken.authData(),
-                delegate: installDelegate
+            try await signWithAuthToken(signingAuthToken, appURL: url)
+        } else if let offlineSigning {
+            let workingDir = URL(
+                fileURLWithPath: FileManager.default.currentDirectoryPath,
+                isDirectory: true
             )
-            do {
-                defer { d.out.print() }
-                try await installer.signInPlace(app: url)
-            } catch let error as CancellationError {
-                throw error
-            } catch {
-                d.out.print("Error: \(error)")
-                throw ExitCode.failure
-            }
+            try await offlineSigning.sign(app: url, workingDir: workingDir)
         }
 
-        let finalURL: URL
-        if ipa {
-            @Dependency(\.zipCompressor) var compressor
-            finalURL = url.deletingPathExtension().appendingPathExtension("ipa")
-            let tmpDir = try TemporaryDirectory(name: "Payload")
-            let payloadDir = tmpDir.url
-            try FileManager.default.moveItem(at: url, to: payloadDir.appendingPathComponent(url.lastPathComponent))
-            let ipaURL = try await compressor.compress(directory: payloadDir) { progress in
-                if let progress {
-                    let percent = Int(progress * 100)
-                    d.out.print("\rPackaging... \(percent)%", terminator: "")
-                } else {
-                    d.out.print("\rPackaging...", terminator: "")
-                }
-            }
-            d.out.print()
-            try? FileManager.default.removeItem(at: finalURL)
-            try FileManager.default.moveItem(at: ipaURL, to: finalURL)
-        } else {
-            finalURL = url
-        }
-
+        let finalURL = ipa ? try await packageIPA(from: url) : url
         d.out.print("Wrote to \(finalURL.path)")
+    }
+
+    private func signWithAuthToken(_ token: AuthToken, appURL: URL) async throws {
+        let installDelegate = XToolInstallerDelegate()
+        let installer = IntegratedInstaller(
+            auth: token.authData(),
+            delegate: installDelegate
+        )
+        do {
+            defer { d.out.print() }
+            try await installer.signInPlace(app: appURL)
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            d.out.print("Error: \(error)")
+            throw ExitCode.failure
+        }
+    }
+
+    private func packageIPA(from url: URL) async throws -> URL {
+        @Dependency(\.zipCompressor) var compressor
+        let finalURL = url.deletingPathExtension().appendingPathExtension("ipa")
+        let tmpDir = try TemporaryDirectory(name: "Payload")
+        let payloadDir = tmpDir.url
+        try FileManager.default.moveItem(at: url, to: payloadDir.appendingPathComponent(url.lastPathComponent))
+        let ipaURL = try await compressor.compress(directory: payloadDir) { progress in
+            if let progress {
+                let percent = Int(progress * 100)
+                d.out.print("\rPackaging... \(percent)%", terminator: "")
+            } else {
+                d.out.print("\rPackaging...", terminator: "")
+            }
+        }
+        d.out.print()
+        try? FileManager.default.removeItem(at: finalURL)
+        try FileManager.default.moveItem(at: ipaURL, to: finalURL)
+        return finalURL
     }
 }
 
