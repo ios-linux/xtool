@@ -144,6 +144,15 @@ struct OriginalHostBuildOperation: Sendable {
             workingDir: workingDir
         )
         let hostInfoPlist = (host.infoPath ?? schema.infoPath).map { resolveURL($0, relativeTo: workingDir) }
+        let hostInfoBase: [String: PlistValue]?
+        if let specPath = host.xcodegenSpecPath, let specTarget = host.xcodegenTarget {
+            hostInfoBase = try XcodeGenInfoExtractor.extract(
+                specURL: resolveURL(specPath, relativeTo: workingDir),
+                target: specTarget
+            )
+        } else {
+            hostInfoBase = nil
+        }
 
         d.out.print("Assembling \(product).app...")
         let assembler = BundleAssembler()
@@ -154,6 +163,9 @@ struct OriginalHostBuildOperation: Sendable {
             destination: destination,
             executableURL: compiledExecutable,
             hostInfoPlistURL: hostInfoPlist,
+            hostInfoBase: hostInfoBase,
+            infoDefaults: host.infoDefaults ?? [:],
+            infoOverrides: host.infoOverrides ?? [:],
             hostSourcePaths: hostSourcePaths,
             frameworks: stagedFrameworks,
             resources: resourceCopies + resources.copies,
@@ -167,6 +179,8 @@ struct OriginalHostBuildOperation: Sendable {
             bundleURL: bundleURL,
             destination: destination,
             entitlementsPath: host.entitlementsPath ?? schema.entitlementsPath,
+            entitlementsOverrides: host.entitlementsOverrides,
+            simulatorEntitlementsOverrides: host.simulatorEntitlementsOverrides,
             workingDir: workingDir
         )
 
@@ -253,13 +267,21 @@ struct OriginalHostBuildOperation: Sendable {
         bundleURL: URL,
         destination: AppleBuildDestination,
         entitlementsPath: String?,
+        entitlementsOverrides: [String: PlistValue]?,
+        simulatorEntitlementsOverrides: [String: PlistValue]?,
         workingDir: URL
     ) async throws {
-        guard destination.isSimulator || entitlementsPath != nil else { return }
+        let entitlementsURL = entitlementsPath.map { resolveURL($0, relativeTo: workingDir) }
+        let entitlementsData = try BundleAssembler.resolveEntitlementsData(
+            entitlementsURL: entitlementsURL,
+            overrides: entitlementsOverrides,
+            simulatorOverrides: simulatorEntitlementsOverrides,
+            isSimulator: destination.isSimulator
+        )
+        guard destination.isSimulator || entitlementsData != nil else { return }
         var mapping: [URL: Data] = [:]
-        if let entitlementsPath {
-            let entURL = resolveURL(entitlementsPath, relativeTo: workingDir)
-            mapping[bundleURL] = try await Data(reading: entURL)
+        if let entitlementsData {
+            mapping[bundleURL] = entitlementsData
         }
         d.out.print("Applying ad-hoc signature...")
         try await d.signer.sign(

@@ -30,6 +30,33 @@ struct SDKBuilderTests {
         #expect(destination == "../../../../../Library/Frameworks/XCTest.framework")
     }
 
+    @Test func slimImportSymlinksTestingCrossImportFrameworksAndSwiftLibSearchPath() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.addSDK("iPhoneOS")
+        try fixture.addSDK("iPhoneSimulator")
+
+        let simDev = fixture.app.appending(path: "Contents/Developer/Platforms/iPhoneSimulator.platform/Developer")
+        try FileManager.default.createDirectory(
+            at: simDev.appending(path: "Library/Frameworks/_Testing_Foundation.framework"),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: simDev.appending(path: "usr/lib/swift"),
+            withIntermediateDirectories: true
+        )
+
+        let definition = try await fixture.importDeveloper(mode: .buildSlim)
+
+        let simFrameworks = fixture.output.appending(path: "\(fixture.sdkPath("iPhoneSimulator"))/System/Library/Frameworks")
+        let overlayLink = simFrameworks.appending(path: "_Testing_Foundation.framework")
+        let dest = try FileManager.default.destinationOfSymbolicLink(atPath: overlayLink.path)
+        #expect(dest == "../../../../../Library/Frameworks/_Testing_Foundation.framework")
+        let simTriple = try #require(definition.targetTriples["arm64-apple-ios-simulator"])
+        #expect(simTriple.includeSearchPaths.contains("Developer/Platforms/iPhoneSimulator.platform/Developer/usr/lib/swift"))
+        #expect(simTriple.librarySearchPaths.contains("Developer/Platforms/iPhoneSimulator.platform/Developer/usr/lib/swift"))
+    }
+
     @Test(arguments: ["arm64-apple-ios", "arm64-apple-ios-simulator"])
     func originalHostSelectsBundledMachOLinker(triple: String) throws {
         let fixture = try Fixture()

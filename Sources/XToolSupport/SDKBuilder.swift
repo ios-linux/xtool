@@ -667,10 +667,14 @@ struct SDKBuilder {
             try finalizePlatform(at: platformDir, sdkRoot: isIOSOnly ? root : alias, allowMissingManifest: isIOSOnly)
 
             let platformPath = "Developer/Platforms/\(platform.rawValue).platform/Developer"
+            var searchPaths = ["\(platformPath)/usr/lib"]
+            if platformDir.appending(path: "Developer/usr/lib/swift").dirExists {
+                searchPaths.append("\(platformPath)/usr/lib/swift")
+            }
             let definition = SDKDefinition.Triple(
                 sdkRootPath: "\(platformPath)/SDKs/\(root.lastPathComponent)",
-                includeSearchPaths: ["\(platformPath)/usr/lib"],
-                librarySearchPaths: ["\(platformPath)/usr/lib"],
+                includeSearchPaths: searchPaths,
+                librarySearchPaths: searchPaths,
                 swiftResourcesPath: "Developer/\(swiftResources)",
                 swiftStaticResourcesPath: "Developer/\(swiftResources)_static",
                 toolsetPaths: ["toolset.json"]
@@ -732,6 +736,35 @@ struct SDKBuilder {
             atPath: "\(fwk)/XCTestCore.framework",
             withDestinationPath: "\(lib)/PrivateFrameworks/XCTestCore.framework"
         )
+
+        // Symlink additional Developer/Library/Frameworks (such as Swift Testing cross-import
+        // overlays like _Testing_Foundation.framework in Xcode 27+) into System/Library/Frameworks.
+        let devFrameworks = platformDir.appending(path: "Developer/Library/Frameworks")
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: devFrameworks.path) {
+            for entry in entries.sorted() where entry.hasSuffix(".framework") {
+                let linkPath = "\(fwk)/\(entry)"
+                if !FileManager.default.fileExists(atPath: linkPath) &&
+                    (try? FileManager.default.attributesOfItem(atPath: linkPath)) == nil {
+                    try FileManager.default.createSymbolicLink(
+                        atPath: linkPath,
+                        withDestinationPath: "\(lib)/Frameworks/\(entry)"
+                    )
+                }
+            }
+        }
+        let devPrivateFrameworks = platformDir.appending(path: "Developer/Library/PrivateFrameworks")
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: devPrivateFrameworks.path) {
+            for entry in entries.sorted() where entry.hasPrefix("_Testing_") && entry.hasSuffix(".framework") {
+                let linkPath = "\(fwk)/\(entry)"
+                if !FileManager.default.fileExists(atPath: linkPath) &&
+                    (try? FileManager.default.attributesOfItem(atPath: linkPath)) == nil {
+                    try FileManager.default.createSymbolicLink(
+                        atPath: linkPath,
+                        withDestinationPath: "\(lib)/PrivateFrameworks/\(entry)"
+                    )
+                }
+            }
+        }
 
         /*
          Apply patches to load OpenAppleMacros as the swift-plugin-server

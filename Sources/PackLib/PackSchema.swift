@@ -2,6 +2,85 @@ import Foundation
 import Yams
 import XUtils
 
+/// Strongly typed, `Sendable` property-list value used for `Info.plist` and
+/// entitlements overrides in `xtool.yml` v2.
+public enum PlistValue: Codable, Sendable, Equatable {
+    case string(String)
+    case bool(Bool)
+    case int(Int)
+    case double(Double)
+    case array([PlistValue])
+    case dictionary([String: PlistValue])
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let value = try? container.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? container.decode(Int.self) {
+            self = .int(value)
+        } else if let value = try? container.decode(Double.self) {
+            self = .double(value)
+        } else if let value = try? container.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? container.decode([PlistValue].self) {
+            self = .array(value)
+        } else if let value = try? container.decode([String: PlistValue].self) {
+            self = .dictionary(value)
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unsupported property-list value type."
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let value): try container.encode(value)
+        case .bool(let value): try container.encode(value)
+        case .int(let value): try container.encode(value)
+        case .double(let value): try container.encode(value)
+        case .array(let value): try container.encode(value)
+        case .dictionary(let value): try container.encode(value)
+        }
+    }
+
+    /// Converts a dynamic object produced by `Yams.load(yaml:)` into a `PlistValue`.
+    public init(yamlObject: Any) throws {
+        if type(of: yamlObject) == Bool.self, let value = yamlObject as? Bool {
+            self = .bool(value)
+        } else if type(of: yamlObject) == Int.self, let value = yamlObject as? Int {
+            self = .int(value)
+        } else if type(of: yamlObject) == Double.self, let value = yamlObject as? Double {
+            self = .double(value)
+        } else if let value = yamlObject as? String {
+            self = .string(value)
+        } else if let value = yamlObject as? [Any] {
+            self = .array(try value.map { try PlistValue(yamlObject: $0) })
+        } else if let value = yamlObject as? [String: Any] {
+            var dict: [String: PlistValue] = [:]
+            for (k, v) in value {
+                dict[k] = try PlistValue(yamlObject: v)
+            }
+            self = .dictionary(dict)
+        } else {
+            throw StringError("Unsupported YAML property-list value of type \(type(of: yamlObject)).")
+        }
+    }
+
+    public func toPropertyListObject() -> Any {
+        switch self {
+        case .string(let value): return value
+        case .bool(let value): return value
+        case .int(let value): return value
+        case .double(let value): return value
+        case .array(let value): return value.map { $0.toPropertyListObject() }
+        case .dictionary(let value): return value.mapValues { $0.toPropertyListObject() }
+        }
+    }
+}
+
 public struct PackSchemaBase: Codable, Sendable {
     public enum Version: Int, Codable, Sendable {
         case v1 = 1
@@ -33,7 +112,13 @@ public struct PackSchemaBase: Codable, Sendable {
         public var processedResourcesDirectory: String?
         public var bridgingHeader: String?
         public var infoPath: String?
+        public var xcodegenSpecPath: String?
+        public var xcodegenTarget: String?
+        public var infoDefaults: [String: PlistValue]?
+        public var infoOverrides: [String: PlistValue]?
         public var entitlementsPath: String?
+        public var entitlementsOverrides: [String: PlistValue]?
+        public var simulatorEntitlementsOverrides: [String: PlistValue]?
         public var deploymentTarget: String?
         public var marketingVersion: String?
         public var buildVersion: String?
@@ -61,7 +146,13 @@ public struct PackSchemaBase: Codable, Sendable {
             processedResourcesDirectory: String? = nil,
             bridgingHeader: String? = nil,
             infoPath: String? = nil,
+            xcodegenSpecPath: String? = nil,
+            xcodegenTarget: String? = nil,
+            infoDefaults: [String: PlistValue]? = nil,
+            infoOverrides: [String: PlistValue]? = nil,
             entitlementsPath: String? = nil,
+            entitlementsOverrides: [String: PlistValue]? = nil,
+            simulatorEntitlementsOverrides: [String: PlistValue]? = nil,
             deploymentTarget: String? = nil,
             marketingVersion: String? = nil,
             buildVersion: String? = nil,
@@ -88,7 +179,13 @@ public struct PackSchemaBase: Codable, Sendable {
             self.processedResourcesDirectory = processedResourcesDirectory
             self.bridgingHeader = bridgingHeader
             self.infoPath = infoPath
+            self.xcodegenSpecPath = xcodegenSpecPath
+            self.xcodegenTarget = xcodegenTarget
+            self.infoDefaults = infoDefaults
+            self.infoOverrides = infoOverrides
             self.entitlementsPath = entitlementsPath
+            self.entitlementsOverrides = entitlementsOverrides
+            self.simulatorEntitlementsOverrides = simulatorEntitlementsOverrides
             self.deploymentTarget = deploymentTarget
             self.marketingVersion = marketingVersion
             self.buildVersion = buildVersion
@@ -128,6 +225,10 @@ public struct PackSchemaBase: Codable, Sendable {
         public var frameworkPath: String?
         public var gradleTask: String?
         public var gradleArgs: [String]?
+        public var preLinkTasks: [String]?
+        public var preLinkGradleArgs: [String]?
+        public var linkGradleArgs: [String]?
+        public var retryTransientRepoFailures: Bool?
         public var composeResourcesTask: String?
         public var composeResourcesPath: String?
 
@@ -143,6 +244,10 @@ public struct PackSchemaBase: Codable, Sendable {
             frameworkPath: String? = nil,
             gradleTask: String? = nil,
             gradleArgs: [String]? = nil,
+            preLinkTasks: [String]? = nil,
+            preLinkGradleArgs: [String]? = nil,
+            linkGradleArgs: [String]? = nil,
+            retryTransientRepoFailures: Bool? = nil,
             composeResourcesTask: String? = nil,
             composeResourcesPath: String? = nil
         ) {
@@ -157,6 +262,10 @@ public struct PackSchemaBase: Codable, Sendable {
             self.frameworkPath = frameworkPath
             self.gradleTask = gradleTask
             self.gradleArgs = gradleArgs
+            self.preLinkTasks = preLinkTasks
+            self.preLinkGradleArgs = preLinkGradleArgs
+            self.linkGradleArgs = linkGradleArgs
+            self.retryTransientRepoFailures = retryTransientRepoFailures
             self.composeResourcesTask = composeResourcesTask
             self.composeResourcesPath = composeResourcesPath
         }
@@ -268,6 +377,20 @@ public struct PackSchema: Sendable {
         }
         if let execName = host.executableName, !isSafeSingleComponent(execName) {
             throw StringError("xtool.yml (v2): 'host.executableName' must be a single path component.")
+        }
+        if let specPath = host.xcodegenSpecPath {
+            if specPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw StringError("xtool.yml (v2): 'host.xcodegenSpecPath' cannot be empty.")
+            }
+            if host.infoPath != nil || base.infoPath != nil {
+                throw StringError("xtool.yml (v2): cannot specify both 'infoPath' and 'host.xcodegenSpecPath'.")
+            }
+            guard let xcodegenTarget = host.xcodegenTarget,
+                  !xcodegenTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw StringError("xtool.yml (v2): 'host.xcodegenTarget' is required when 'host.xcodegenSpecPath' is set.")
+            }
+        } else if host.xcodegenTarget != nil {
+            throw StringError("xtool.yml (v2): 'host.xcodegenTarget' requires 'host.xcodegenSpecPath'.")
         }
         let sources = host.sources ?? []
         guard !sources.isEmpty else {

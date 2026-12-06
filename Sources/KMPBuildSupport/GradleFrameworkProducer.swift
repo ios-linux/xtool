@@ -148,38 +148,23 @@ public struct GradleFrameworkProducer: Sendable {
             throw StringError("Gradle wrapper is missing or not executable at '\(wrapperURL.path)'.")
         }
 
-        let module = config.module ?? ""
-        let linkTask = config.gradleTask.map {
-            Self.expandTemplate($0, destination: destination, configuration: configuration)
-        } ?? Self.defaultLinkTask(
-            module: module,
+        let invocations = Self.buildInvocationArguments(
+            config: config,
             destination: destination,
-            configuration: configuration
+            configuration: configuration,
+            projectRoot: projectRoot
         )
-
-        var args: [String] = ["--no-daemon", "--console=plain", linkTask]
-        if let resTask = config.composeResourcesTask, !resTask.isEmpty {
-            args.append(Self.expandTemplate(resTask, destination: destination, configuration: configuration))
+        let retryTransient = config.retryTransientRepoFailures == true
+        for args in invocations {
+            try await Self.runGradleInvocation(
+                wrapperURL: wrapperURL,
+                arguments: args,
+                projectRoot: projectRoot,
+                retryTransient: retryTransient
+            )
         }
-        if let extra = config.gradleArgs {
-            args.append(contentsOf: extra.map {
-                Self.expandTemplate($0, destination: destination, configuration: configuration)
-            })
-        }
 
-        let defaults = Self.frameworkPropertyDefaults(configuration: configuration, arguments: args, projectRoot: projectRoot)
-        args.insert(contentsOf: defaults, at: 0)
-
-        try await Subprocess.run(
-            .path(FilePath(wrapperURL.path)),
-            arguments: .init(args),
-            environment: HostToolEnvironment.child(),
-            workingDirectory: FilePath(projectRoot.path),
-            output: .currentStandardOutput,
-            error: .currentStandardError
-        )
-        .checkSuccess()
-
+        let module = config.module ?? ""
         let frameworkURL: URL
         if let explicitPath = config.frameworkPath, !explicitPath.isEmpty {
             let expanded = Self.expandTemplate(explicitPath, destination: destination, configuration: configuration)
@@ -212,6 +197,217 @@ public struct GradleFrameworkProducer: Sendable {
             linkage: detected,
             composeResourcesURL: resourcesURL
         )
+    }
+
+    /// Builds the ordered list of Gradle CLI argument vectors for a framework build.
+    /// When `config.preLinkTasks` is non-empty, returns two separate `--no-daemon`
+    /// invocations so the compile JVM exits before Kotlin/Native links the framework.
+    public static func buildInvocationArguments(
+        config: PackSchema.FrameworkConfig,
+        destination: AppleBuildDestination,
+        configuration: BuildConfiguration,
+        projectRoot: URL
+    ) -> [[String]] {
+        let expand: (String) -> String = {
+            Self.expandTemplate($0, destination: destination, configuration: configuration)
+        }
+        let sharedArgs = (config.gradleArgs ?? []).map(expand)
+        var invocations: [[String]] = []
+
+        if let preTasks = config.preLinkTasks?.filter({ !$0.isEmpty }), !preTasks.isEmpty {
+            var preArgs: [String] = ["--no-daemon", "--console=plain"]
+            preArgs.append(contentsOf: preTasks.map(expand))
+            preArgs.append(contentsOf: sharedArgs)
+            if let extraPre = config.preLinkGradleArgs {
+                preArgs.append(contentsOf: extraPre.map(expand))
+            }
+            let defaults = Self.frameworkPropertyDefaults(
+                configuration: configuration,
+                arguments: preArgs,
+                projectRoot: projectRoot
+            )
+            preArgs.insert(contentsOf: defaults, at: 0)
+            invocations.append(preArgs)
+        }
+
+        let module = config.module ?? ""
+        let linkTask = config.gradleTask.map(expand) ?? Self.defaultLinkTask(
+            module: module,
+            destination: destination,
+            configuration: configuration
+        )
+        var linkArgs: [String] = ["--no-daemon", "--console=plain", linkTask]
+        if let resTask = config.composeResourcesTask, !resTask.isEmpty {
+            linkArgs.append(expand(resTask))
+        }
+        linkArgs.append(contentsOf: sharedArgs)
+        if let extraLink = config.linkGradleArgs {
+            linkArgs.append(contentsOf: extraLink.map(expand))
+        }
+        let linkDefaults = Self.frameworkPropertyDefaults(
+            configuration: configuration,
+            arguments: linkArgs,
+            projectRoot: projectRoot
+        )
+        linkArgs.insert(contentsOf: linkDefaults, at: 0)
+        invocations.append(linkArgs)
+
+        return invocations
+    }
+
+    static func runGradleInvocation(
+        wrapperURL: URL,
+        arguments: [String],
+        projectRoot: URL,
+        retryTransient: Bool,
+        maxAttempts: Int = 4,
+        baseDelaySeconds: Int = 30
+    ) async throws {
+        if !retryTransient {
+            try await Subprocess.run(
+                .path(FilePath(wrapperURL.path)),
+                arguments: .init(arguments),
+                environment: HostToolEnvironment.child(),
+                workingDirectory: FilePath(projectRoot.path),
+                output: .currentStandardOutput,
+                error: .currentStandardError
+            )
+            .checkSuccess()
+            return
+        }
+
+        let attempts = max(1, maxAttempts)
+        for attempt in 1...attempts {
+            let result = try await Subprocess.run(
+                .path(FilePath(wrapperURL.path)),
+                arguments: .init(arguments),
+                environment: HostToolEnvironment.child(),
+                workingDirectory: FilePath(projectRoot.path),
+                output: .data(limit: .max),
+                error: .data(limit: .max)
+            )
+            if !result.standardOutput.isEmpty {
+                try? FileHandle.standardOutput.write(contentsOf: result.standardOutput)
+            }
+            if !result.standardError.isEmpty {
+                try? FileHandle.standardError.write(contentsOf: result.standardError)
+            }
+            if result.terminationStatus.isSuccess {
+                return
+            }
+            let combined = String(decoding: result.standardOutput, as: UTF8.self)
+                + "\n"
+                + String(decoding: result.standardError, as: UTF8.self)
+            if case .exited(1) = result.terminationStatus,
+               attempt < attempts,
+               Self.isTransientRepositoryFailure(combined) {
+                let delaySeconds = baseDelaySeconds > 0
+                    ? baseDelaySeconds * attempt + Int.random(in: 0..<10)
+                    : 0
+                stderrPrint(
+                    "Gradle repository returned transient HTTP 429/503 or POM failure. " +
+                    "Retrying in \(delaySeconds) seconds (\(attempt)/\(attempts - 1))."
+                )
+                if delaySeconds > 0 {
+                    try await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
+                }
+                continue
+            }
+            try result.checkSuccess()
+        }
+    }
+
+    /// Conservatively classifies Gradle failure output: returns `true` only when every
+    /// reported failure leaf in `* What went wrong:` is a transient HTTP 429/503 repository
+    /// GET/HEAD response (or identical-cause summary), a plugin repository resolution failure,
+    /// or a corrupt/truncated remote POM parse error.
+    public static func isTransientRepositoryFailure(_ output: String) -> Bool {
+        var sections = 0
+        var inFailure = false
+        var seen = false
+        var bad = false
+        var responses = 0
+        var transient = false
+        var duplicate = false
+        var previous = ""
+        var previousIndent = 0
+        var pluginRepoFail = false
+        var pomTransient = false
+
+        let sameLineRegex = try! NSRegularExpression(
+            pattern: #"> Could not (?:GET|HEAD) 'https://[^']+'\.? Received status code (?:429|503) from server:"#
+        )
+        let prevGetHeadRegex = try! NSRegularExpression(
+            pattern: #"^Could not (?:GET|HEAD) 'https://[^']+'\.?$"#
+        )
+        let statusRegex = try! NSRegularExpression(
+            pattern: #"> Received status code (?:429|503) from server:"#
+        )
+        let duplicateRegex = try! NSRegularExpression(
+            pattern: #"> There (?:is|are) [0-9]+ more failures? with identical causes?\.$"#
+        )
+        let pluginRepoRegex = try! NSRegularExpression(
+            pattern: #"Plugin Repositories \(could not resolve plugin artifact '[^']+'\)"#
+        )
+
+        func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            return regex.firstMatch(in: text, range: range) != nil
+        }
+
+        for rawLine in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : String(rawLine)
+            if line == "* What went wrong:" {
+                sections += 1
+                inFailure = true
+                continue
+            }
+            if line.hasPrefix("* ") {
+                inFailure = false
+                continue
+            }
+            guard inFailure else { continue }
+
+            // Check for indented Gradle failure tree node (`^[ \t]*> `).
+            var idx = line.startIndex
+            var indent = 0
+            while idx < line.endIndex && (line[idx] == " " || line[idx] == "\t") {
+                idx = line.index(after: idx)
+                indent += 1
+            }
+            if idx < line.endIndex, line[idx] == ">" {
+                let afterGT = line.index(after: idx)
+                if afterGT < line.endIndex, line[afterGT] == " " {
+                    if seen && indent <= previousIndent && !transient && !duplicate {
+                        bad = true
+                    }
+                    let sameLine = matches(sameLineRegex, line)
+                    let splitLine = indent > previousIndent
+                        && matches(prevGetHeadRegex, previous)
+                        && matches(statusRegex, line)
+                    transient = sameLine || splitLine
+                    if transient {
+                        responses += 1
+                    }
+                    duplicate = matches(duplicateRegex, line)
+                    previous = String(line[line.index(after: afterGT)...])
+                    previousIndent = indent
+                    seen = true
+                }
+            }
+
+            if matches(pluginRepoRegex, line) {
+                pluginRepoFail = true
+            }
+            if line.contains("> Could not parse POM https://") {
+                pomTransient = true
+            }
+        }
+
+        return sections == 1
+            && ((responses > 0 && !bad && (transient || duplicate))
+                || (pluginRepoFail && !seen)
+                || pomTransient)
     }
 
     static func frameworkPropertyDefaults(

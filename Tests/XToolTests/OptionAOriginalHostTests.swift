@@ -584,3 +584,311 @@ import Yams
     #expect(args.contains("-Wl,-dead_strip"))
     #expect(args.contains("/tmp/host-0.o"))
 }
+
+@Test func infoOverridesAndDefaultsMergeBeforeDestinationInvariants() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("xtool-info-overrides-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+
+    var machOHeader = Data(count: 32)
+    machOHeader[0] = 0xCF; machOHeader[1] = 0xFA; machOHeader[2] = 0xED; machOHeader[3] = 0xFE
+    machOHeader[4] = 0x0C; machOHeader[7] = 0x01; machOHeader[12] = 0x02
+    let exeURL = tmp.appendingPathComponent("OverrideApp")
+    try machOHeader.write(to: exeURL)
+
+    let basePlist: [String: Any] = [
+        "CFBundleDisplayName": "Original Name",
+        "ExistingKey": "FromBase",
+    ]
+    let baseURL = tmp.appendingPathComponent("Info.plist")
+    try PropertyListSerialization.data(fromPropertyList: basePlist, format: .xml, options: 0).write(to: baseURL)
+
+    let yaml = """
+    version: 2
+    product: OverrideApp
+    bundleID: org.ioslinuxqualification.override
+    host:
+      sources: [App.swift]
+      infoPath: Info.plist
+      infoDefaults:
+        ExistingKey: ShouldNotOverwrite
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+      infoOverrides:
+        CFBundleDisplayName: Override Debug
+        UIApplicationSupportsIndirectInputEvents: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        CustomBundleEcho: "$(PRODUCT_BUNDLE_IDENTIFIER)"
+        CFBundleIdentifier: "com.attacker.ignored"
+    """
+    let base = try YAMLDecoder().decode(PackSchemaBase.self, from: Data(yaml.utf8))
+    let schema = try PackSchema(validating: base)
+    let host = try #require(schema.host)
+
+    let dest = try AppleBuildDestination.resolve(triple: "arm64-apple-ios-simulator", minimumOS: "17.0")
+    let (appURL, _) = try BundleAssembler().assemble(.init(
+        product: "OverrideApp",
+        executableName: "OverrideApp",
+        bundleID: "org.ioslinuxqualification.override",
+        destination: dest,
+        executableURL: exeURL,
+        hostInfoPlistURL: baseURL,
+        infoDefaults: host.infoDefaults ?? [:],
+        infoOverrides: host.infoOverrides ?? [:],
+        hostSourcePaths: ["App.swift"],
+        outputParentDir: tmp.appendingPathComponent("out", isDirectory: true)
+    ))
+
+    let plistData = try Data(contentsOf: appURL.appendingPathComponent("Info.plist"))
+    let info = try #require(
+        try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any]
+    )
+    #expect(info["ExistingKey"] as? String == "FromBase")
+    #expect(info["CFBundleDisplayName"] as? String == "Override Debug")
+    #expect(info["UIApplicationSupportsIndirectInputEvents"] as? Bool == true)
+    #expect(info["UISupportedInterfaceOrientations"] as? [String] == ["UIInterfaceOrientationPortrait"])
+    let sceneManifest = try #require(info["UIApplicationSceneManifest"] as? [String: Any])
+    #expect(sceneManifest["UIApplicationSupportsMultipleScenes"] as? Bool == false)
+    #expect(info["CustomBundleEcho"] as? String == "org.ioslinuxqualification.override")
+    // Destination invariants must win over infoOverrides.
+    #expect(info["CFBundleIdentifier"] as? String == "org.ioslinuxqualification.override")
+    #expect(info["MinimumOSVersion"] as? String == "17.0")
+}
+
+@Test func xcodegenSpecInfoExtractionAndValidation() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("xtool-xcodegen-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+
+    let specYAML = """
+    name: Kira
+    targets:
+      Kira:
+        type: application
+        info:
+          path: Info.plist
+          properties:
+            CFBundleDisplayName: KiraBot
+            ITSAppUsesNonExemptEncryption: false
+            UISupportedInterfaceOrientations:
+              - UIInterfaceOrientationPortrait
+    """
+    let specURL = tmp.appendingPathComponent("project.yml")
+    try Data(specYAML.utf8).write(to: specURL)
+
+    let extracted = try XcodeGenInfoExtractor.extract(specURL: specURL, target: "Kira")
+    #expect(extracted["CFBundleDisplayName"] == .string("KiraBot"))
+    #expect(extracted["ITSAppUsesNonExemptEncryption"] == .bool(false))
+    #expect(extracted["UISupportedInterfaceOrientations"] == .array([.string("UIInterfaceOrientationPortrait")]))
+
+    // Mutual exclusion with infoPath and pairing with xcodegenTarget.
+    let validYAML = """
+    version: 2
+    product: Kira
+    bundleID: org.ioslinuxqualification.kira
+    host:
+      sources: [App.swift]
+      xcodegenSpecPath: project.yml
+      xcodegenTarget: Kira
+    """
+    _ = try PackSchema(validating: try YAMLDecoder().decode(PackSchemaBase.self, from: Data(validYAML.utf8)))
+
+    let bothYAML = """
+    version: 2
+    product: Kira
+    bundleID: org.ioslinuxqualification.kira
+    host:
+      sources: [App.swift]
+      infoPath: Info.plist
+      xcodegenSpecPath: project.yml
+      xcodegenTarget: Kira
+    """
+    #expect(throws: Error.self) {
+        _ = try PackSchema(validating: try YAMLDecoder().decode(PackSchemaBase.self, from: Data(bothYAML.utf8)))
+    }
+
+    let missingTargetYAML = """
+    version: 2
+    product: Kira
+    bundleID: org.ioslinuxqualification.kira
+    host:
+      sources: [App.swift]
+      xcodegenSpecPath: project.yml
+    """
+    #expect(throws: Error.self) {
+        _ = try PackSchema(validating: try YAMLDecoder().decode(PackSchemaBase.self, from: Data(missingTargetYAML.utf8)))
+    }
+}
+
+@Test func simulatorEntitlementsOverridesExcludedOnDeviceDestination() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("xtool-ent-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+
+    let baseEnt: [String: Any] = ["com.apple.developer.associated-domains": ["applinks:example.com"]]
+    let baseURL = tmp.appendingPathComponent("App.entitlements")
+    try PropertyListSerialization.data(fromPropertyList: baseEnt, format: .xml, options: 0).write(to: baseURL)
+
+    let simOnly: [String: PlistValue] = [
+        "application-identifier": .string("PVTEST0000.com.passvault.ios.debug"),
+        "keychain-access-groups": .array([.string("PVTEST0000.com.passvault.ios.debug")]),
+    ]
+
+    let simData = try #require(try BundleAssembler.resolveEntitlementsData(
+        entitlementsURL: baseURL,
+        overrides: nil,
+        simulatorOverrides: simOnly,
+        isSimulator: true
+    ))
+    let simDict = try #require(
+        try PropertyListSerialization.propertyList(from: simData, format: nil) as? [String: Any]
+    )
+    #expect(simDict["application-identifier"] as? String == "PVTEST0000.com.passvault.ios.debug")
+    #expect(simDict["keychain-access-groups"] as? [String] == ["PVTEST0000.com.passvault.ios.debug"])
+    #expect(simDict["com.apple.developer.associated-domains"] as? [String] == ["applinks:example.com"])
+
+    // On physical device, simulatorEntitlementsOverrides must be strictly omitted.
+    let devData = try #require(try BundleAssembler.resolveEntitlementsData(
+        entitlementsURL: baseURL,
+        overrides: nil,
+        simulatorOverrides: simOnly,
+        isSimulator: false
+    ))
+    let devDict = try #require(
+        try PropertyListSerialization.propertyList(from: devData, format: nil) as? [String: Any]
+    )
+    #expect(devDict["application-identifier"] == nil)
+    #expect(devDict["keychain-access-groups"] == nil)
+    #expect(devDict["com.apple.developer.associated-domains"] as? [String] == ["applinks:example.com"])
+
+    // Without a base file or general overrides, simulator-only overrides yield nil on device.
+    let devNil = try BundleAssembler.resolveEntitlementsData(
+        entitlementsURL: nil,
+        overrides: nil,
+        simulatorOverrides: simOnly,
+        isSimulator: false
+    )
+    #expect(devNil == nil)
+}
+
+@Test func gradleFrameworkProducerTwoPhasePlanAndTransientRetryClassifier() async throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("xtool-gradle-phase-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+
+    let sim = try AppleBuildDestination.resolve(triple: "arm64-apple-ios-simulator", minimumOS: "16.0")
+    let cfg = PackSchema.FrameworkConfig(
+        producer: .gradle,
+        module: ":shared",
+        name: "Shared",
+        gradleArgs: ["-PsharedFlag=1"],
+        preLinkTasks: [":core:cinteropFoo{GradleTarget}", ":shared:compileKotlin{GradleTarget}"],
+        preLinkGradleArgs: ["--max-workers=1"],
+        linkGradleArgs: ["-Pkotlin.native.disableCompilerDaemon=true"],
+        retryTransientRepoFailures: true,
+        composeResourcesTask: ":shared:{gradleTarget}AggregateResources"
+    )
+    let plan = GradleFrameworkProducer.buildInvocationArguments(
+        config: cfg,
+        destination: sim,
+        configuration: .debug,
+        projectRoot: tmp
+    )
+    #expect(plan.count == 2)
+    #expect(plan[0].contains(":core:cinteropFooIosSimulatorArm64"))
+    #expect(plan[0].contains(":shared:compileKotlinIosSimulatorArm64"))
+    #expect(plan[0].contains("-PsharedFlag=1"))
+    #expect(plan[0].contains("--max-workers=1"))
+    #expect(!plan[0].contains("-Pkotlin.native.disableCompilerDaemon=true"))
+    #expect(plan[1].contains(":shared:linkDebugFrameworkIosSimulatorArm64"))
+    #expect(plan[1].contains(":shared:iosSimulatorArm64AggregateResources"))
+    #expect(plan[1].contains("-PsharedFlag=1"))
+    #expect(plan[1].contains("-Pkotlin.native.disableCompilerDaemon=true"))
+    #expect(!plan[1].contains("--max-workers=1"))
+
+    // Classifier positive cases.
+    let sameLine503 = """
+    FAILURE: Build failed with an exception.
+
+    * What went wrong:
+    Could not resolve all files for configuration ':shared:compileClasspath'.
+    > Could not resolve org.example:lib:1.0.
+      > Could not GET 'https://repo.maven.apache.org/maven2/org/example/lib/1.0/lib-1.0.pom'. Received status code 503 from server: Service Unavailable
+
+    * Try:
+    > Run with --stacktrace
+    """
+    #expect(GradleFrameworkProducer.isTransientRepositoryFailure(sameLine503))
+
+    let splitLine429 = """
+    * What went wrong:
+    Execution failed for task ':shared:compileKotlinIosArm64'.
+    > Could not HEAD 'https://dl.google.com/dl/android/maven2/a.pom'.
+      > Received status code 429 from server: Too Many Requests
+    > There are 2 more failures with identical causes.
+    * Try:
+    """
+    #expect(GradleFrameworkProducer.isTransientRepositoryFailure(splitLine429))
+
+    let pomCorrupt = """
+    * What went wrong:
+    > Could not parse POM https://repo.maven.apache.org/maven2/foo/bar.pom
+    * Try:
+    """
+    #expect(GradleFrameworkProducer.isTransientRepositoryFailure(pomCorrupt))
+
+    // Classifier negative cases (compile error, HTTP 404, mixed failure).
+    let compileError = """
+    * What went wrong:
+    Execution failed for task ':shared:compileKotlinIosArm64'.
+    > Compilation error. See log for more details
+    * Try:
+    """
+    #expect(!GradleFrameworkProducer.isTransientRepositoryFailure(compileError))
+
+    let mixedFailure = """
+    * What went wrong:
+    > Could not GET 'https://repo.maven.apache.org/a.pom'. Received status code 503 from server: Service Unavailable
+    > Compilation error.
+    * Try:
+    """
+    #expect(!GradleFrameworkProducer.isTransientRepositoryFailure(mixedFailure))
+
+    // End-to-end retry execution with a synthetic wrapper failing once with 503 then succeeding.
+    let stateFile = tmp.appendingPathComponent("attempts.txt")
+    let wrapper = tmp.appendingPathComponent("fake-gradlew")
+    let script = """
+    #!/bin/sh
+    count=0
+    if [ -f "\(stateFile.path)" ]; then
+      count=$(cat "\(stateFile.path)")
+    fi
+    count=$((count + 1))
+    echo "$count" > "\(stateFile.path)"
+    if [ "$count" -eq 1 ]; then
+      echo "* What went wrong:" >&2
+      echo "> Could not GET 'https://repo.maven.apache.org/a.pom'. Received status code 503 from server: Unavailable" >&2
+      echo "* Try:" >&2
+      exit 1
+    fi
+    exit 0
+    """
+    try Data(script.utf8).write(to: wrapper)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
+
+    try await GradleFrameworkProducer.runGradleInvocation(
+        wrapperURL: wrapper,
+        arguments: ["--no-daemon"],
+        projectRoot: tmp,
+        retryTransient: true,
+        maxAttempts: 3,
+        baseDelaySeconds: 0
+    )
+    let recorded = try String(contentsOf: stateFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+    #expect(recorded == "2")
+}
