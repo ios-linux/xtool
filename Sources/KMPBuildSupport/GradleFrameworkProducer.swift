@@ -23,6 +23,7 @@ public struct GradleFrameworkProducer: Sendable {
                 config: config,
                 bundleID: bundleID,
                 destination: destination,
+                configuration: configuration,
                 workingDirectory: workingDirectory
             )
         case .gradle:
@@ -64,21 +65,44 @@ public struct GradleFrameworkProducer: Sendable {
             .appendingPathComponent("build/bin/\(destination.gradleTarget)/\(configDir)/\(name).framework", isDirectory: true)
     }
 
+    /// Expands destination and build-configuration placeholders in `xtool.yml` v2
+    /// framework task names, Gradle arguments, and output/resource paths while leaving
+    /// literal strings untouched.
+    public static func expandTemplate(
+        _ value: String,
+        destination: AppleBuildDestination,
+        configuration: BuildConfiguration
+    ) -> String {
+        let gradleTarget = destination.gradleTarget
+        let capitalizedTarget = gradleTarget.prefix(1).uppercased() + gradleTarget.dropFirst()
+        let configLower = configuration == .release ? "release" : "debug"
+        let configTitle = configuration == .release ? "Release" : "Debug"
+        return value
+            .replacingOccurrences(of: "{gradleTarget}", with: gradleTarget)
+            .replacingOccurrences(of: "{GradleTarget}", with: capitalizedTarget)
+            .replacingOccurrences(of: "{konanTarget}", with: destination.konanTarget)
+            .replacingOccurrences(of: "{configuration}", with: configLower)
+            .replacingOccurrences(of: "{Configuration}", with: configTitle)
+    }
+
     private func validatePrebuilt(
         config: PackSchema.FrameworkConfig,
         bundleID: String,
         destination: AppleBuildDestination,
+        configuration: BuildConfiguration,
         workingDirectory: URL
     ) throws -> StagedFramework {
         let frameworkURL: URL
         if let path = config.xcframeworkPath {
+            let expanded = Self.expandTemplate(path, destination: destination, configuration: configuration)
             frameworkURL = try XCFrameworkSlice.resolve(
-                in: resolvePath(path, relativeTo: workingDirectory),
+                in: resolvePath(expanded, relativeTo: workingDirectory),
                 name: config.name,
                 destination: destination
             )
         } else if let path = config.frameworkPath, !path.isEmpty {
-            frameworkURL = resolvePath(path, relativeTo: workingDirectory)
+            let expanded = Self.expandTemplate(path, destination: destination, configuration: configuration)
+            frameworkURL = resolvePath(expanded, relativeTo: workingDirectory)
         } else {
             throw StringError("Missing prebuilt framework path for '\(config.name)'.")
         }
@@ -88,7 +112,10 @@ public struct GradleFrameworkProducer: Sendable {
             destination: destination,
             expected: config.linkage
         )
-        let resourcesURL = try validateComposeResources(config.composeResourcesPath, relativeTo: workingDirectory)
+        let expandedResPath = config.composeResourcesPath.map {
+            Self.expandTemplate($0, destination: destination, configuration: configuration)
+        }
+        let resourcesURL = try validateComposeResources(expandedResPath, relativeTo: workingDirectory)
         return StagedFramework(
             name: config.name,
             frameworkURL: frameworkURL,
@@ -122,7 +149,9 @@ public struct GradleFrameworkProducer: Sendable {
         }
 
         let module = config.module ?? ""
-        let linkTask = config.gradleTask ?? Self.defaultLinkTask(
+        let linkTask = config.gradleTask.map {
+            Self.expandTemplate($0, destination: destination, configuration: configuration)
+        } ?? Self.defaultLinkTask(
             module: module,
             destination: destination,
             configuration: configuration
@@ -130,10 +159,12 @@ public struct GradleFrameworkProducer: Sendable {
 
         var args: [String] = ["--no-daemon", "--console=plain", linkTask]
         if let resTask = config.composeResourcesTask, !resTask.isEmpty {
-            args.append(resTask)
+            args.append(Self.expandTemplate(resTask, destination: destination, configuration: configuration))
         }
         if let extra = config.gradleArgs {
-            args.append(contentsOf: extra)
+            args.append(contentsOf: extra.map {
+                Self.expandTemplate($0, destination: destination, configuration: configuration)
+            })
         }
 
         let defaults = Self.frameworkPropertyDefaults(configuration: configuration, arguments: args, projectRoot: projectRoot)
@@ -151,7 +182,8 @@ public struct GradleFrameworkProducer: Sendable {
 
         let frameworkURL: URL
         if let explicitPath = config.frameworkPath, !explicitPath.isEmpty {
-            frameworkURL = resolvePath(explicitPath, relativeTo: projectRoot)
+            let expanded = Self.expandTemplate(explicitPath, destination: destination, configuration: configuration)
+            frameworkURL = resolvePath(expanded, relativeTo: projectRoot)
         } else {
             frameworkURL = Self.defaultFrameworkOutputURL(
                 projectRoot: projectRoot,
@@ -169,7 +201,10 @@ public struct GradleFrameworkProducer: Sendable {
             destination: destination,
             expected: config.linkage
         )
-        let resourcesURL = try validateComposeResources(config.composeResourcesPath, relativeTo: projectRoot)
+        let expandedResPath = config.composeResourcesPath.map {
+            Self.expandTemplate($0, destination: destination, configuration: configuration)
+        }
+        let resourcesURL = try validateComposeResources(expandedResPath, relativeTo: projectRoot)
         return StagedFramework(
             name: config.name,
             frameworkURL: frameworkURL,

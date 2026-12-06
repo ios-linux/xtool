@@ -38,6 +38,8 @@ public struct PackSchemaBase: Codable, Sendable {
         public var emitDSYM: Bool?
         public var swiftLanguageMode: String?
         public var swiftDefines: [String]?
+        public var debugSwiftDefines: [String]?
+        public var releaseSwiftDefines: [String]?
         public var linkedFrameworks: [String]?
         public var linkedLibraries: [String]?
         public var extraSwiftFlags: [String]?
@@ -62,6 +64,8 @@ public struct PackSchemaBase: Codable, Sendable {
             emitDSYM: Bool? = nil,
             swiftLanguageMode: String? = nil,
             swiftDefines: [String]? = nil,
+            debugSwiftDefines: [String]? = nil,
+            releaseSwiftDefines: [String]? = nil,
             linkedFrameworks: [String]? = nil,
             linkedLibraries: [String]? = nil,
             extraSwiftFlags: [String]? = nil,
@@ -85,10 +89,24 @@ public struct PackSchemaBase: Codable, Sendable {
             self.emitDSYM = emitDSYM
             self.swiftLanguageMode = swiftLanguageMode
             self.swiftDefines = swiftDefines
+            self.debugSwiftDefines = debugSwiftDefines
+            self.releaseSwiftDefines = releaseSwiftDefines
             self.linkedFrameworks = linkedFrameworks
             self.linkedLibraries = linkedLibraries
             self.extraSwiftFlags = extraSwiftFlags
             self.extraLinkerFlags = extraLinkerFlags
+        }
+
+        /// Returns combined `swiftDefines` plus configuration-specific defines (`debugSwiftDefines` or
+        /// `releaseSwiftDefines`), preserving order and avoiding duplicates.
+        public func effectiveSwiftDefines(for configuration: BuildConfiguration) -> [String] {
+            let scoped = configuration == .release ? (releaseSwiftDefines ?? []) : (debugSwiftDefines ?? [])
+            var seen: Set<String> = []
+            var result: [String] = []
+            for define in (swiftDefines ?? []) + scoped where seen.insert(define).inserted {
+                result.append(define)
+            }
+            return result
         }
     }
 
