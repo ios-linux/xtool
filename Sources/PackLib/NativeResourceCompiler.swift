@@ -37,6 +37,10 @@ package struct NativeResourceCompiler {
             let source = try input(path, extension: "storyboard", directory: false, relativeTo: workingDir)
             output.copies.append(try await compileStoryboard(source, in: temporaryDir))
         }
+        for path in host.stringsFiles ?? [] {
+            let source = try input(path, extension: "strings", directory: false, relativeTo: workingDir)
+            output.copies.append(try compileStrings(source, overrides: host.stringsOverrides ?? [:], in: temporaryDir))
+        }
         return output
     }
 
@@ -98,6 +102,22 @@ package struct NativeResourceCompiler {
         try ResourceOutput.validateStoryboard(result)
         let path = localized ? localization.lastPathComponent + "/" + name : name
         return BundleResourceCopy(source: result, relativeDestination: path)
+    }
+
+    private func compileStrings(
+        _ source: URL,
+        overrides: [String: String],
+        in parent: URL
+    ) throws -> BundleResourceCopy {
+        let work = try freshDirectory(in: parent)
+        let localization = source.deletingLastPathComponent()
+        let localized = localization.pathExtension == "lproj"
+        let compiled = try StringsCompiler.compile(Data(contentsOf: source), overrides: overrides)
+        let name = source.lastPathComponent
+        let dest = work.appendingPathComponent(name)
+        try compiled.write(to: dest, options: .atomic)
+        let relative = localized ? localization.lastPathComponent + "/" + name : name
+        return BundleResourceCopy(source: dest, relativeDestination: relative)
     }
 
     private enum Tool {
