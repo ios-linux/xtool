@@ -536,3 +536,51 @@ import Yams
     #expect(try parsedFromPEM.data() == der)
     #expect(try parsedFromDER.data() == der)
 }
+
+@Test func originalHostSupportsObjCOnlySchemaAndClangLinkPlan() throws {
+    let yaml = """
+    version: 2
+    product: LegacyObjCApp
+    bundleID: org.ioslinuxqualification.objc
+    host:
+      sources: [main.m, AppDelegate.m]
+      linkedFrameworks: [UIKit, Foundation]
+      linkedLibraries: [z]
+    """
+    let base = try YAMLDecoder().decode(PackSchemaBase.self, from: Data(yaml.utf8))
+    let schema = try PackSchema(validating: base)
+    #expect(schema.version == .v2)
+    #expect(schema.host?.sources == ["main.m", "AppDelegate.m"])
+
+    let dest = try AppleBuildDestination.resolve(triple: "arm64-apple-ios-simulator", minimumOS: "16.0")
+    let out = URL(fileURLWithPath: "/tmp/LegacyObjCApp")
+    let obj0 = URL(fileURLWithPath: "/tmp/host-0.o")
+    let req = OriginalHostCompiler.Request(
+        moduleName: "LegacyObjCApp",
+        executableName: "LegacyObjCApp",
+        destination: dest,
+        configuration: .release,
+        swiftSources: [],
+        objcSources: [URL(fileURLWithPath: "/tmp/main.m")],
+        linkedFrameworks: ["UIKit", "Foundation"],
+        linkedLibraries: ["z"],
+        extraLinkerFlags: ["-dead_strip"],
+        outputExecutableURL: out
+    )
+    let args = OriginalHostCompiler.buildClangLinkArguments(
+        for: req,
+        sdkRoot: "/sdk/iPhoneSimulator.sdk",
+        objcObjects: [obj0]
+    )
+    #expect(args.contains("-target"))
+    #expect(args.contains(dest.clangTriple))
+    #expect(args.contains("-isysroot"))
+    #expect(args.contains("/sdk/iPhoneSimulator.sdk"))
+    #expect(args.contains("-fobjc-arc"))
+    #expect(args.contains("-framework"))
+    #expect(args.contains("UIKit"))
+    #expect(args.contains("-lz"))
+    #expect(args.contains("-Wl,-rpath,@executable_path/Frameworks"))
+    #expect(args.contains("-Wl,-dead_strip"))
+    #expect(args.contains("/tmp/host-0.o"))
+}

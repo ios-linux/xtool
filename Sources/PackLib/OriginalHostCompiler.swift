@@ -185,9 +185,51 @@ public struct OriginalHostCompiler: Sendable {
         return try await linkHost(request: request, sdkRoot: sdkRoot, objcObjects: [])
     }
 
+    public static func buildClangLinkArguments(
+        for request: Request,
+        sdkRoot: String,
+        objcObjects: [URL]
+    ) -> [String] {
+        var args: [String] = [
+            "-target", request.destination.clangTriple,
+            "-isysroot", sdkRoot,
+            "-fobjc-arc",
+        ]
+        if let clangResourceDir = request.destination.clangResourceDirPath {
+            args += ["-resource-dir", clangResourceDir]
+        }
+        if let toolsetBin = request.destination.toolsetBinPath {
+            let lld = URL(fileURLWithPath: toolsetBin).appendingPathComponent("ld64.lld")
+            if FileManager.default.fileExists(atPath: lld.path) {
+                args += ["-fuse-ld=lld", "--ld-path=\(lld.path)"]
+            }
+        }
+        var frameworkSearchDirs: Set<String> = []
+        for fw in request.frameworks {
+            let parent = fw.frameworkURL.deletingLastPathComponent().path
+            if frameworkSearchDirs.insert(parent).inserted {
+                args += ["-F", parent]
+            }
+            args += ["-framework", fw.name]
+        }
+        args += request.linkedFrameworks.flatMap { ["-framework", $0] }
+        args += request.linkedLibraries.map { "-l\($0)" }
+        args += ["-Wl,-rpath,@executable_path/Frameworks"]
+        args += request.extraLinkerFlags.flatMap { ["-Wl,\($0)"] }
+        args += objcObjects.map(\.path)
+        args += ["-o", request.outputExecutableURL.path]
+        return args
+    }
+
     private func linkWithDebugObjects(_ request: Request, sdkRoot: String, directory: URL) async throws -> URL {
-        guard !request.swiftSources.isEmpty else {
-            throw StringError("Objective-C-only host linking is not yet implemented; supply Swift host sources.")
+        if request.swiftSources.isEmpty {
+            var objcObjects: [URL] = []
+            for (index, source) in request.objcSources.enumerated() {
+                let object = directory.appendingPathComponent("host-objc-\(index).o")
+                try await compileObjCSource(source, to: object, request: request, sdkRoot: sdkRoot)
+                objcObjects.append(object)
+            }
+            return try await linkHost(request: request, sdkRoot: sdkRoot, objcObjects: objcObjects)
         }
         let swiftc = try await BuildSettings.swiftcURL()
         let swiftObject = directory.appendingPathComponent("host-swift.o")
@@ -266,8 +308,17 @@ public struct OriginalHostCompiler: Sendable {
         sdkRoot: String,
         objcObjects: [URL]
     ) async throws -> URL {
-        guard !request.swiftSources.isEmpty else {
-            throw StringError("Objective-C-only host linking is not yet implemented; supply Swift host sources.")
+        if request.swiftSources.isEmpty {
+            let args = Self.buildClangLinkArguments(for: request, sdkRoot: sdkRoot, objcObjects: objcObjects)
+            try await Subprocess.run(
+                .name("clang"),
+                arguments: .init(args),
+                environment: HostToolEnvironment.child(),
+                output: .currentStandardOutput,
+                error: .currentStandardError
+            )
+            .checkSuccess()
+            return request.outputExecutableURL
         }
         let swiftcPath = try await BuildSettings.swiftcURL()
         let args = Self.buildSwiftcArguments(for: request, sdkRoot: sdkRoot, objcObjects: objcObjects)
