@@ -263,3 +263,45 @@ private func makeLegacyThinDylib(cpuType: UInt32) -> Data {
     )
     #expect(stagedLegacy.linkage == .dynamic)
 }
+
+@Test func stringsCompilerCompilesLocalizedStringsToBinaryPlist() async throws {
+    let fm = FileManager.default
+    let work = try TemporaryDirectory(name: "xtool-strings")
+    let temp = try TemporaryDirectory(name: "xtool-strings-out")
+    let lproj = work.url.appendingPathComponent("en.lproj", isDirectory: true)
+    try fm.createDirectory(at: lproj, withIntermediateDirectories: true)
+    let source = lproj.appendingPathComponent("InfoPlist.strings")
+    let contents = """
+    /* Localized display name */
+    "CFBundleDisplayName" = "Parlor";
+    // Escaped prompt
+    "NSLocalNetworkUsageDescription" = "Play \\"nearby\\"\\nwith friends";
+    """
+    try Data(contents.utf8).write(to: source)
+
+    let destination = try AppleBuildDestination.resolve(triple: "arm64-apple-ios-simulator", minimumOS: "16.0")
+    let host = PackSchema.OriginalHost(
+        sources: ["App.swift"],
+        stringsFiles: ["en.lproj/InfoPlist.strings"],
+        stringsOverrides: ["CFBundleDisplayName": "Parlor Debug"]
+    )
+    let compiled = try await NativeResourceCompiler(destination: destination, module: "Parlor")
+        .compile(host, workingDir: work.url, temporaryDir: temp.url)
+    #expect(compiled.copies.count == 1)
+    let copy = try #require(compiled.copies.first)
+    #expect(copy.relativeDestination == "en.lproj/InfoPlist.strings")
+    let data = try Data(contentsOf: copy.source)
+    #expect(data.starts(with: Data("bplist00".utf8)))
+    var format: PropertyListSerialization.PropertyListFormat = .xml
+    let parsed = try #require(
+        PropertyListSerialization.propertyList(from: data, format: &format) as? [String: String]
+    )
+    #expect(format == .binary)
+    #expect(parsed["CFBundleDisplayName"] == "Parlor Debug")
+    #expect(parsed["NSLocalNetworkUsageDescription"] == "Play \"nearby\"\nwith friends")
+
+    // Malformed entry without semicolon must fail closed.
+    #expect(throws: Error.self) {
+        _ = try StringsCompiler.parse(Data("\"Key\" = \"MissingSemicolon\"".utf8))
+    }
+}

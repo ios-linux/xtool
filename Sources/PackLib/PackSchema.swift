@@ -28,6 +28,8 @@ public struct PackSchemaBase: Codable, Sendable {
         public var assetCatalogs: [String]?
         public var appIcon: String?
         public var storyboards: [String]?
+        public var stringsFiles: [String]?
+        public var stringsOverrides: [String: String]?
         public var processedResourcesDirectory: String?
         public var bridgingHeader: String?
         public var infoPath: String?
@@ -54,6 +56,8 @@ public struct PackSchemaBase: Codable, Sendable {
             assetCatalogs: [String]? = nil,
             appIcon: String? = nil,
             storyboards: [String]? = nil,
+            stringsFiles: [String]? = nil,
+            stringsOverrides: [String: String]? = nil,
             processedResourcesDirectory: String? = nil,
             bridgingHeader: String? = nil,
             infoPath: String? = nil,
@@ -79,6 +83,8 @@ public struct PackSchemaBase: Codable, Sendable {
             self.assetCatalogs = assetCatalogs
             self.appIcon = appIcon
             self.storyboards = storyboards
+            self.stringsFiles = stringsFiles
+            self.stringsOverrides = stringsOverrides
             self.processedResourcesDirectory = processedResourcesDirectory
             self.bridgingHeader = bridgingHeader
             self.infoPath = infoPath
