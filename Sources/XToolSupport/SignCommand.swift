@@ -67,6 +67,7 @@ struct SignCommand: AsyncParsableCommand {
         }
 
         let isDMG = targetURL.pathExtension.lowercased() == "dmg"
+        let isAdhoc = adhoc || (p12 == nil && signingCert == nil && signingKey == nil)
         let needsExternalCLI = isDMG || p12 != nil || hardenedRuntime || timestamp || timestampURL != nil
 
         if needsExternalCLI {
@@ -76,7 +77,7 @@ struct SignCommand: AsyncParsableCommand {
         }
 
         if verify {
-            try await verifySignature(targetURL: targetURL)
+            try await verifySignature(targetURL: targetURL, isAdhoc: isAdhoc, isDMG: isDMG)
         }
         d.out.print("Signed \(targetURL.path)")
     }
@@ -138,8 +139,16 @@ struct SignCommand: AsyncParsableCommand {
         ).checkSuccess()
     }
 
-    private func verifySignature(targetURL: URL) async throws {
+    private func verifySignature(targetURL: URL, isAdhoc: Bool, isDMG: Bool) async throws {
+        if isDMG {
+            try Self.verifyDMGSignature(at: targetURL, requireCMS: !isAdhoc)
+            return
+        }
         let verifyTarget = Self.resolveVerificationTarget(for: targetURL)
+        if isAdhoc {
+            try Self.verifyMachOAdHocSignature(at: verifyTarget)
+            return
+        }
         if let binary = Self.resolveRCodesignBinary() {
             try await Subprocess.run(
                 .path(FilePath(binary)),
@@ -150,6 +159,191 @@ struct SignCommand: AsyncParsableCommand {
             return
         }
         _ = try await d.signer.analyze(executable: verifyTarget)
+    }
+
+    /// Structurally verifies an appended UDIF `.dmg` code signature SuperBlob (`#70`).
+    /// `rcodesign verify` only accepts Mach-O binaries, so DMGs must verify their `koly`
+    /// trailer and embedded `0xfade0cc0` SuperBlob + `0xfade0c02` CodeDirectory directly.
+    package static func verifyDMGSignature(at dmgURL: URL, requireCMS: Bool) throws {
+        let data = try Data(contentsOf: dmgURL)
+        let trailerSize = 512
+        guard data.count >= trailerSize else {
+            throw Console.Error("DMG verification failed: file smaller than 512-byte UDIF koly trailer.")
+        }
+        let trailerStart = data.count - trailerSize
+        guard data[trailerStart..<(trailerStart + 4)] == Data("koly".utf8),
+              readBE32(data, at: trailerStart + 4) == 4,
+              readBE32(data, at: trailerStart + 8) == UInt32(trailerSize) else {
+            throw Console.Error("DMG verification failed: invalid UDIF koly trailer.")
+        }
+        let xmlOffset = readBE64(data, at: trailerStart + 216)
+        let xmlLength = readBE64(data, at: trailerStart + 224)
+        let csOffset = readBE64(data, at: trailerStart + 232)
+        let csLength = readBE64(data, at: trailerStart + 240)
+        let trailerLimit = UInt64(trailerStart)
+
+        let sigStart: Int
+        let sigLength: Int
+        if csOffset > 0, csLength > 0, csOffset <= trailerLimit, csLength <= trailerLimit - csOffset {
+            sigStart = Int(csOffset)
+            sigLength = Int(csLength)
+        } else if xmlOffset <= trailerLimit, xmlLength <= trailerLimit - xmlOffset {
+            sigStart = Int(xmlOffset + xmlLength)
+            sigLength = trailerStart - sigStart
+        } else {
+            throw Console.Error("DMG verification failed: invalid UDIF XML/signature offsets.")
+        }
+        guard sigStart >= 0, sigLength >= 12, sigStart + sigLength <= trailerStart else {
+            throw Console.Error("DMG verification failed: no embedded code signature found before koly trailer.")
+        }
+        let blob = Data(data[sigStart..<(sigStart + sigLength)])
+        try verifyEmbeddedSuperBlob(blob, requireAdHocFlag: !requireCMS, requireCMS: requireCMS)
+    }
+
+    /// Structurally verifies an ad-hoc (`CS_ADHOC`) Mach-O code signature (`#70`).
+    /// `rcodesign verify` requires a CMS signature blob and rejects valid ad-hoc signatures.
+    package static func verifyMachOAdHocSignature(at binaryURL: URL) throws {
+        let data = try Data(contentsOf: binaryURL)
+        guard data.count >= 8 else {
+            throw Console.Error("Ad-hoc verification failed: binary is too small.")
+        }
+        let magic = readBE32(data, at: 0)
+        if magic == 0xCAFE_BABE || magic == 0xBEBA_FECA {
+            let isSwapped = magic == 0xBEBA_FECA
+            let count = Int(isSwapped ? readLE32(data, at: 4) : readBE32(data, at: 4))
+            guard count > 0, 8 + count * 20 <= data.count else {
+                throw Console.Error("Ad-hoc verification failed: invalid universal Mach-O header.")
+            }
+            for idx in 0..<count {
+                let entryOff = 8 + idx * 20
+                let off = Int(isSwapped ? readLE32(data, at: entryOff + 8) : readBE32(data, at: entryOff + 8))
+                let size = Int(isSwapped ? readLE32(data, at: entryOff + 12) : readBE32(data, at: entryOff + 12))
+                guard off >= 0, size > 0, off + size <= data.count else {
+                    throw Console.Error("Ad-hoc verification failed: invalid universal slice bounds.")
+                }
+                try verifyThinMachOAdHocSlice(Data(data[off..<(off + size)]))
+            }
+            return
+        }
+        try verifyThinMachOAdHocSlice(data)
+    }
+
+    private static func verifyThinMachOAdHocSlice(_ slice: Data) throws {
+        guard slice.count >= 32 else {
+            throw Console.Error("Ad-hoc verification failed: Mach-O slice too small.")
+        }
+        let magicLE = readLE32(slice, at: 0)
+        let headerSize: Int
+        let littleEndian: Bool
+        switch magicLE {
+        case 0xFEED_FACF:
+            headerSize = 32
+            littleEndian = true
+        case 0xFEED_FACE:
+            headerSize = 28
+            littleEndian = true
+        case 0xCFFA_EDFE:
+            headerSize = 32
+            littleEndian = false
+        case 0xCEFA_EDFE:
+            headerSize = 28
+            littleEndian = false
+        default:
+            throw Console.Error("Ad-hoc verification failed: unsupported Mach-O magic.")
+        }
+        let readU32: (Int) -> UInt32 = { littleEndian ? readLE32(slice, at: $0) : readBE32(slice, at: $0) }
+        let ncmds = Int(readU32(16))
+        var cursor = headerSize
+        for _ in 0..<ncmds {
+            guard cursor + 8 <= slice.count else { break }
+            let cmd = readU32(cursor)
+            let cmdsize = Int(readU32(cursor + 4))
+            guard cmdsize >= 8, cursor + cmdsize <= slice.count else { break }
+            if cmd == 0x1D && cmdsize >= 16 { // LC_CODE_SIGNATURE
+                let dataoff = Int(readU32(cursor + 8))
+                let datasize = Int(readU32(cursor + 12))
+                guard dataoff >= 0, datasize >= 12, dataoff + datasize <= slice.count else {
+                    throw Console.Error("Ad-hoc verification failed: LC_CODE_SIGNATURE bounds invalid.")
+                }
+                let blob = Data(slice[dataoff..<(dataoff + datasize)])
+                try verifyEmbeddedSuperBlob(blob, requireAdHocFlag: true, requireCMS: false)
+                return
+            }
+            cursor += cmdsize
+        }
+        throw Console.Error("Ad-hoc verification failed: missing LC_CODE_SIGNATURE load command.")
+    }
+
+    private static func verifyEmbeddedSuperBlob(
+        _ blob: Data,
+        requireAdHocFlag: Bool,
+        requireCMS: Bool
+    ) throws {
+        guard blob.count >= 12,
+              readBE32(blob, at: 0) == 0xFADE_0CC0 else {
+            throw Console.Error("Signature verification failed: invalid SuperBlob magic.")
+        }
+        let declaredLen = Int(readBE32(blob, at: 4))
+        let count = Int(readBE32(blob, at: 8))
+        guard declaredLen >= 12, declaredLen <= blob.count, count >= 1,
+              12 + count * 8 <= declaredLen else {
+            throw Console.Error("Signature verification failed: malformed SuperBlob header.")
+        }
+        var foundCodeDirectory = false
+        var foundCMS = false
+        for idx in 0..<count {
+            let idxOff = 12 + idx * 8
+            let slotType = readBE32(blob, at: idxOff)
+            let offset = Int(readBE32(blob, at: idxOff + 4))
+            guard offset >= 12, offset + 8 <= declaredLen else {
+                throw Console.Error("Signature verification failed: SuperBlob slot offset out of bounds.")
+            }
+            let subMagic = readBE32(blob, at: offset)
+            let subLen = Int(readBE32(blob, at: offset + 4))
+            guard subLen >= 8, offset + subLen <= declaredLen else {
+                throw Console.Error("Signature verification failed: SuperBlob entry truncated.")
+            }
+            if slotType == 0 && subMagic == 0xFADE_0C02 { // CSSLOT_CODEDIRECTORY
+                guard subLen >= 40 else {
+                    throw Console.Error("Signature verification failed: CodeDirectory too short.")
+                }
+                let version = readBE32(blob, at: offset + 8)
+                let flags = readBE32(blob, at: offset + 12)
+                guard version >= 0x20000 else {
+                    throw Console.Error("Signature verification failed: unsupported CodeDirectory version.")
+                }
+                if requireAdHocFlag && (flags & 0x2) == 0 {
+                    throw Console.Error("Ad-hoc verification failed: CS_ADHOC flag not set on CodeDirectory.")
+                }
+                foundCodeDirectory = true
+            } else if slotType == 0x10000 && subMagic == 0xFADE_0B01 && subLen > 8 {
+                foundCMS = true
+            }
+        }
+        guard foundCodeDirectory else {
+            throw Console.Error("Signature verification failed: CodeDirectory slot missing.")
+        }
+        if requireCMS && !foundCMS {
+            throw Console.Error("Signature verification failed: expected CMS signature blob is missing.")
+        }
+    }
+
+    private static func readBE32(_ data: Data, at offset: Int) -> UInt32 {
+        (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+
+    private static func readLE32(_ data: Data, at offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func readBE64(_ data: Data, at offset: Int) -> UInt64 {
+        (UInt64(readBE32(data, at: offset)) << 32) | UInt64(readBE32(data, at: offset + 4))
     }
 
     /// Resolves the main Mach-O executable for `.app`/`.framework` bundle directories because
