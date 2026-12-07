@@ -10,7 +10,7 @@ struct RemediationWaveTests {
             .appending(path: "xtool-remediation-\(UUID().uuidString)", directoryHint: .isDirectory)
         let app = root.appending(path: "Xcode.app", directoryHint: .isDirectory)
         let output = root.appending(path: "darwin.artifactbundle", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
         // Root Xcode metadata (#27)

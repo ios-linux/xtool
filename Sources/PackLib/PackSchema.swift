@@ -250,7 +250,6 @@ public struct PackSchemaBase: Codable, Sendable {
         public var composeResourcesTask: String?
         public var composeResourcesPath: String?
 
-        // swiftlint:disable:next function_parameter_count
         public init(
             producer: FrameworkProducerKind,
             artifactKind: FrameworkArtifactKind? = nil,
