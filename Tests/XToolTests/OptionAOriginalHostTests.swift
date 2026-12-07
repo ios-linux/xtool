@@ -1031,3 +1031,65 @@ import Yams
     #expect(!objcOverridden.contains(clangRes.standardizedFileURL.path))
     #expect(objcOverridden.contains("/custom/clang"))
 }
+
+@Test func mixedSwiftObjCHostEmitsGeneratedSwiftHeaderBeforeObjCCompile() throws {
+    let dest = try AppleBuildDestination.resolve(triple: "arm64-apple-ios-simulator", minimumOS: "16.0")
+    let fwURL = URL(fileURLWithPath: "/opt/staged/OpenSSL.framework")
+    let staged = StagedFramework(
+        name: "OpenSSL",
+        frameworkURL: fwURL,
+        bundleID: "org.ioslinuxqualification.mixedhost.openssl",
+        linkage: .static
+    )
+    let req = OriginalHostCompiler.Request(
+        moduleName: "MixedHostApp",
+        executableName: "MixedHostApp",
+        destination: dest,
+        configuration: .release,
+        swiftSources: [URL(fileURLWithPath: "/work/App/Main.swift")],
+        objcSources: [URL(fileURLWithPath: "/work/App/Bridge.m")],
+        bridgingHeader: URL(fileURLWithPath: "/work/App/Bridging.h"),
+        frameworks: [staged],
+        headerSearchPaths: [URL(fileURLWithPath: "/work/App")],
+        outputExecutableURL: URL(fileURLWithPath: "/work/out/MixedHostApp")
+    )
+    let genDir = URL(fileURLWithPath: "/tmp/xtool-mixed")
+    let genHeader = genDir.appendingPathComponent("MixedHostApp-Swift.h")
+    let swiftObj = genDir.appendingPathComponent("host-swift.o")
+    let objcObj = genDir.appendingPathComponent("host-objc-0.o")
+
+    let swiftObjArgs = OriginalHostCompiler.buildSwiftObjectCompileArguments(
+        for: req,
+        sdkRoot: "/sdk/iPhoneSimulator.sdk",
+        objectURL: swiftObj,
+        emitObjCHeaderPath: genHeader
+    )
+    #expect(swiftObjArgs.contains("-whole-module-optimization"))
+    #expect(swiftObjArgs.contains("-emit-object"))
+    #expect(swiftObjArgs.contains("-emit-objc-header"))
+    let hasEmitHeaderPath = zip(swiftObjArgs, swiftObjArgs.dropFirst())
+        .contains { $0 == "-emit-objc-header-path" && $1 == genHeader.path }
+    #expect(hasEmitHeaderPath)
+    let hasXccF = zip(swiftObjArgs, zip(swiftObjArgs.dropFirst(), zip(swiftObjArgs.dropFirst(2), swiftObjArgs.dropFirst(3))))
+        .contains { $0 == "-Xcc" && $1.0 == "-F" && $1.1.0 == "-Xcc" && $1.1.1 == "/opt/staged" }
+    #expect(hasXccF)
+
+    let objcArgs = OriginalHostCompiler.buildObjCCompileArguments(
+        for: URL(fileURLWithPath: "/work/App/Bridge.m"),
+        to: objcObj,
+        request: req,
+        sdkRoot: "/sdk/iPhoneSimulator.sdk",
+        generatedHeaderDir: genDir
+    )
+    let hasGenI = zip(objcArgs, objcArgs.dropFirst()).contains { $0 == "-I" && $1 == genDir.path }
+    #expect(hasGenI)
+
+    let linkArgs = OriginalHostCompiler.buildSwiftLinkObjectsArguments(
+        for: req,
+        sdkRoot: "/sdk/iPhoneSimulator.sdk",
+        objects: [swiftObj, objcObj]
+    )
+    #expect(linkArgs.contains(swiftObj.path))
+    #expect(linkArgs.contains(objcObj.path))
+    #expect(linkArgs.contains("/work/out/MixedHostApp"))
+}
