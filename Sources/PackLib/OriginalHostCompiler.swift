@@ -190,6 +190,10 @@ public struct OriginalHostCompiler: Sendable {
         }
 
         var objcObjects: [URL] = []
+        if !request.objcSources.isEmpty && !request.swiftSources.isEmpty {
+            let objDir = try TemporaryDirectory(name: "xtool-mixed-host-objs")
+            return try await compileAndLinkMixedHost(request, sdkRoot: sdkRoot, directory: objDir.url, emitDebugInfo: request.configuration != .release)
+        }
         if !request.objcSources.isEmpty {
             let objDir = try TemporaryDirectory(name: "xtool-objc-objs")
             for (idx, src) in request.objcSources.enumerated() {
@@ -201,6 +205,48 @@ public struct OriginalHostCompiler: Sendable {
         }
 
         return try await linkHost(request: request, sdkRoot: sdkRoot, objcObjects: [])
+    }
+
+    public static func buildSwiftObjectCompileArguments(
+        for request: Request,
+        sdkRoot: String,
+        objectURL: URL,
+        emitObjCHeaderPath: URL? = nil,
+        forceDebugInfo: Bool = false
+    ) -> [String] {
+        var compileArgs = baseCompilerFlags(for: request, sdkRoot: sdkRoot)
+        var frameworkDirs: Set<String> = []
+        for framework in request.frameworks {
+            let parent = framework.frameworkURL.deletingLastPathComponent().path
+            if frameworkDirs.insert(parent).inserted {
+                compileArgs += ["-F", parent, "-Xcc", "-F", "-Xcc", parent]
+            }
+        }
+        compileArgs += request.extraSwiftFlags
+        if forceDebugInfo && !compileArgs.contains("-g") {
+            compileArgs.append("-g")
+        }
+        compileArgs += ["-whole-module-optimization", "-emit-object"]
+        if let headerPath = emitObjCHeaderPath {
+            compileArgs += ["-emit-objc-header", "-emit-objc-header-path", headerPath.path]
+        }
+        compileArgs += request.swiftSources.map(\.path) + ["-o", objectURL.path]
+        return compileArgs
+    }
+
+    public static func buildSwiftLinkObjectsArguments(
+        for request: Request,
+        sdkRoot: String,
+        objects: [URL]
+    ) -> [String] {
+        var linkArgs = ["-sdk", sdkRoot, "-target", request.destination.clangTriple]
+        if let swiftResourcesPath = request.destination.swiftResourcesPath {
+            linkArgs += ["-resource-dir", swiftResourcesPath]
+        }
+        linkArgs += frameworkAndLinkerFlags(for: request, sdkRoot: sdkRoot)
+        linkArgs += request.extraSwiftFlags + request.extraLinkerFlags.flatMap { ["-Xlinker", $0] }
+        linkArgs += objects.map(\.path) + ["-o", request.outputExecutableURL.path]
+        return linkArgs
     }
 
     public static func buildClangLinkArguments(
@@ -239,28 +285,24 @@ public struct OriginalHostCompiler: Sendable {
         return args
     }
 
-    private func linkWithDebugObjects(_ request: Request, sdkRoot: String, directory: URL) async throws -> URL {
-        if request.swiftSources.isEmpty {
-            var objcObjects: [URL] = []
-            for (index, source) in request.objcSources.enumerated() {
-                let object = directory.appendingPathComponent("host-objc-\(index).o")
-                try await compileObjCSource(source, to: object, request: request, sdkRoot: sdkRoot)
-                objcObjects.append(object)
-            }
-            return try await linkHost(request: request, sdkRoot: sdkRoot, objcObjects: objcObjects)
-        }
+    private func compileAndLinkMixedHost(
+        _ request: Request,
+        sdkRoot: String,
+        directory: URL,
+        emitDebugInfo: Bool
+    ) async throws -> URL {
         let swiftc = try await BuildSettings.swiftcURL()
         let swiftObject = directory.appendingPathComponent("host-swift.o")
-        var compileArgs = Self.baseCompilerFlags(for: request, sdkRoot: sdkRoot)
-        var debugFrameworkDirs: Set<String> = []
-        for framework in request.frameworks {
-            let parent = framework.frameworkURL.deletingLastPathComponent().path
-            if debugFrameworkDirs.insert(parent).inserted {
-                compileArgs += ["-F", parent, "-Xcc", "-F", "-Xcc", parent]
-            }
-        }
-        compileArgs += request.extraSwiftFlags + ["-g", "-whole-module-optimization", "-emit-object"]
-        compileArgs += request.swiftSources.map(\.path) + ["-o", swiftObject.path]
+        let generatedHeader: URL? = request.objcSources.isEmpty
+            ? nil
+            : directory.appendingPathComponent("\(request.moduleName)-Swift.h")
+        let compileArgs = Self.buildSwiftObjectCompileArguments(
+            for: request,
+            sdkRoot: sdkRoot,
+            objectURL: swiftObject,
+            emitObjCHeaderPath: generatedHeader,
+            forceDebugInfo: emitDebugInfo
+        )
         try await Subprocess.run(
             .path(swiftc),
             arguments: .init(compileArgs),
@@ -269,19 +311,19 @@ public struct OriginalHostCompiler: Sendable {
             error: .currentStandardError
         ).checkSuccess()
 
-        var objects = [swiftObject.path]
+        var objects = [swiftObject]
         for (index, source) in request.objcSources.enumerated() {
             let object = directory.appendingPathComponent("host-objc-\(index).o")
-            try await compileObjCSource(source, to: object, request: request, sdkRoot: sdkRoot)
-            objects.append(object.path)
+            try await compileObjCSource(
+                source,
+                to: object,
+                request: request,
+                sdkRoot: sdkRoot,
+                generatedHeaderDir: generatedHeader?.deletingLastPathComponent()
+            )
+            objects.append(object)
         }
-        var linkArgs = ["-sdk", sdkRoot, "-target", request.destination.clangTriple]
-        if let swiftResourcesPath = request.destination.swiftResourcesPath {
-            linkArgs += ["-resource-dir", swiftResourcesPath]
-        }
-        linkArgs += Self.frameworkAndLinkerFlags(for: request, sdkRoot: sdkRoot)
-        linkArgs += request.extraSwiftFlags + request.extraLinkerFlags.flatMap { ["-Xlinker", $0] }
-        linkArgs += objects + ["-o", request.outputExecutableURL.path]
+        let linkArgs = Self.buildSwiftLinkObjectsArguments(for: request, sdkRoot: sdkRoot, objects: objects)
         try await Subprocess.run(
             .path(swiftc),
             arguments: .init(linkArgs),
@@ -292,6 +334,19 @@ public struct OriginalHostCompiler: Sendable {
         return request.outputExecutableURL
     }
 
+    private func linkWithDebugObjects(_ request: Request, sdkRoot: String, directory: URL) async throws -> URL {
+        if request.swiftSources.isEmpty {
+            var objcObjects: [URL] = []
+            for (index, source) in request.objcSources.enumerated() {
+                let object = directory.appendingPathComponent("host-objc-\(index).o")
+                try await compileObjCSource(source, to: object, request: request, sdkRoot: sdkRoot)
+                objcObjects.append(object)
+            }
+            return try await linkHost(request: request, sdkRoot: sdkRoot, objcObjects: objcObjects)
+        }
+        return try await compileAndLinkMixedHost(request, sdkRoot: sdkRoot, directory: directory, emitDebugInfo: true)
+    }
+
     private static func hasCustomResourceDir(in flags: [String]) -> Bool {
         flags.contains { $0 == "-resource-dir" || $0.hasPrefix("-resource-dir=") }
     }
@@ -300,7 +355,8 @@ public struct OriginalHostCompiler: Sendable {
         for source: URL,
         to objectURL: URL,
         request: Request,
-        sdkRoot: String
+        sdkRoot: String,
+        generatedHeaderDir: URL? = nil
     ) -> [String] {
         var args: [String] = [
             "-target", request.destination.clangTriple,
@@ -318,6 +374,9 @@ public struct OriginalHostCompiler: Sendable {
             args += ["-iframework", subFrameworks.path]
         }
         var seenHeaderDirs: Set<String> = []
+        if let generatedHeaderDir, seenHeaderDirs.insert(generatedHeaderDir.path).inserted {
+            args += ["-I", generatedHeaderDir.path]
+        }
         for headerDir in request.headerSearchPaths {
             if seenHeaderDirs.insert(headerDir.path).inserted {
                 args += ["-I", headerDir.path]
@@ -343,10 +402,17 @@ public struct OriginalHostCompiler: Sendable {
         _ source: URL,
         to objectURL: URL,
         request: Request,
-        sdkRoot: String
+        sdkRoot: String,
+        generatedHeaderDir: URL? = nil
     ) async throws {
         let clangPath = try await BuildSettings.clangURL()
-        let args = Self.buildObjCCompileArguments(for: source, to: objectURL, request: request, sdkRoot: sdkRoot)
+        let args = Self.buildObjCCompileArguments(
+            for: source,
+            to: objectURL,
+            request: request,
+            sdkRoot: sdkRoot,
+            generatedHeaderDir: generatedHeaderDir
+        )
 
         try await Subprocess.run(
             .path(clangPath),
