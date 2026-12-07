@@ -72,8 +72,11 @@ package struct NativeResourceCompiler {
         try ResourceOutput.requireDirectory(work)
         let partialData = try ResourceOutput.readRegularFile(partial)
         try ResourceOutput.requireDirectory(products)
-        try ResourceOutput.requireFile(products.appendingPathComponent("Assets.car"))
-        let copies = try ResourceOutput.children(products).map { url in
+        let children = try ResourceOutput.children(products)
+        if !children.isEmpty {
+            try ResourceOutput.requireFile(products.appendingPathComponent("Assets.car"))
+        }
+        let copies = try children.map { url in
             guard url.lastPathComponent == "Assets.car" || url.pathExtension.lowercased() == "png" else {
                 throw StringError("Unexpected actool output at \(url.path).")
             }
