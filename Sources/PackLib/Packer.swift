@@ -237,7 +237,8 @@ public struct Packer: Sendable {
 
             if macOSApp {
                 let pkgInfoPath = outputURL.appendingPathComponent("Contents/PkgInfo")
-                try Data("\(product.type.fourCharCode)????".utf8).write(to: pkgInfoPath)
+                let pkgType = (info["CFBundlePackageType"] as? String) ?? "APPL"
+                try Data("\(pkgType)????".utf8).write(to: pkgInfoPath)
             }
         }
     }
