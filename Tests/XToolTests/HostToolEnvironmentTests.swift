@@ -24,6 +24,8 @@ func restoresSavedHostPathExactly(_ saved: String) {
     let ordinary = ["LD_LIBRARY_PATH": "/opt/app/usr/lib"]
     #expect(HostToolEnvironment.sanitized(ordinary) == ordinary)
     #expect(HostToolEnvironment.sanitized(ordinary, extractedRoot: "/opt/app").isEmpty)
+    let extractedUsr = ["LD_LIBRARY_PATH": "/opt/app/usr/lib:/custom/lib"]
+    #expect(HostToolEnvironment.sanitized(extractedUsr, extractedRoot: "/opt/app/usr") == ["LD_LIBRARY_PATH": "/custom/lib"])
     let legacy = ["OPTION_A_HOST_LD_LIBRARY_PATH": "/saved"]
     #expect(HostToolEnvironment.sanitized(legacy) == ["OPTION_A_HOST_LD_LIBRARY_PATH": "/saved", "LD_LIBRARY_PATH": "/saved"])
 }

@@ -9,11 +9,14 @@ package enum HostToolEnvironment {
         } else if let root = source["APPDIR"] ?? extractedRoot, root.hasPrefix("/"),
                   let current = source["LD_LIBRARY_PATH"] {
             let directory = URL(fileURLWithPath: root).standardizedFileURL
-            guard directory.path != "/" else { return result }
-            let library = directory.appendingPathComponent("usr/lib").path
+            guard directory.path != "/" && directory.path != "/usr" else { return result }
+            let packagedLibs: Set<String> = [
+                directory.appendingPathComponent("usr/lib").path,
+                directory.appendingPathComponent("lib").path,
+            ]
             let paths = current.components(separatedBy: ":")
             let kept = paths.filter {
-                !$0.hasPrefix("/") || URL(fileURLWithPath: $0).standardizedFileURL.path != library
+                !$0.hasPrefix("/") || !packagedLibs.contains(URL(fileURLWithPath: $0).standardizedFileURL.path)
             }
             if paths.count != kept.count {
                 result["LD_LIBRARY_PATH"] = kept.isEmpty ? nil : kept.joined(separator: ":")
