@@ -280,20 +280,17 @@ public struct Planner: Sendable {
         return merged
     }
 
-    private static func expandPlistValue(_ value: Any, variables: [String: String]) -> Sendable {
+    private static func expandPlistValue(_ value: Sendable, variables: [String: String]) -> Sendable {
         if let str = value as? String {
             return (BundleAssembler.expandXcodeVariables(str, variables: variables) as? String) ?? str
         }
-        if let arr = value as? [Any] {
+        if let arr = value as? [Sendable] {
             return arr.map { expandPlistValue($0, variables: variables) }
         }
-        if let dict = value as? [String: Any] {
+        if let dict = value as? [String: Sendable] {
             return dict.mapValues { expandPlistValue($0, variables: variables) }
         }
-        if let sendable = value as? Sendable {
-            return sendable
-        }
-        return String(describing: value)
+        return value
     }
 
     private static func findUnresolvedXcodeVariable(in value: Any) -> String? {
