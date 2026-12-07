@@ -25,6 +25,7 @@ public struct Packer: Sendable {
         }
 
         let packageSwift = packageDir.appendingPathComponent("Package.swift")
+        let isMacOS = Packer.isMacOS(triple: buildSettings.triple)
         let contents = """
         // swift-tools-version: 6.0
         import PackageDescription
@@ -45,7 +46,7 @@ public struct Packer: Sendable {
                             dependencies: [
                                 .product(name: "\($0.product)", package: "RootPackage"),
                             ],
-                            linkerSettings: \($0.linkerSettings)
+                            linkerSettings: \($0.linkerSettings(isMacOS: isMacOS))
                         )
                         """
                     }
@@ -141,9 +142,19 @@ public struct Packer: Sendable {
         outputURL: URL,
         _ group: inout ThrowingTaskGroup<Void, Error>
     ) throws {
+        let macOSApp = product.type == .application && Packer.isMacOS(triple: buildSettings.triple)
+        let resourcesPrefix = macOSApp ? "Contents/Resources/" : ""
+        let frameworksPrefix = macOSApp ? "Contents/Frameworks/" : "Frameworks/"
+        let executableDst = macOSApp ? "Contents/MacOS/\(product.product)" : product.product
+        let infoPlistRelPath = macOSApp ? "Contents/Info.plist" : "Info.plist"
+
         @Sendable func packFileToRoot(srcName: String) async throws {
             let srcURL = URL(fileURLWithPath: srcName)
-            let destURL = outputURL.appendingPathComponent(srcURL.lastPathComponent)
+            let destURL = URL(
+                fileURLWithPath: "\(resourcesPrefix)\(srcURL.lastPathComponent)",
+                relativeTo: outputURL
+            )
+            try? FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: srcURL, to: destURL)
 
             try Task.checkCancellation()
@@ -160,12 +171,23 @@ public struct Packer: Sendable {
 
         // Ensure output directory is available
         try? FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
+        if macOSApp {
+            try? FileManager.default.createDirectory(
+                at: outputURL.appendingPathComponent("Contents/Resources", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+            try? FileManager.default.createDirectory(
+                at: outputURL.appendingPathComponent("Contents/MacOS", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        }
 
         for command in product.resources {
             group.addTask {
                 switch command {
                 case .bundle(let package, let target):
-                    try await packFile(srcName: "\(package)_\(target).bundle")
+                    let bundleName = "\(package)_\(target).bundle"
+                    try await packFile(srcName: bundleName, dstName: "\(resourcesPrefix)\(bundleName)")
                 case .binaryTarget(let name):
                     let src = URL(fileURLWithPath: "\(name).framework/\(name)", relativeTo: binDir)
                     let magic = Data("!<arch>\n".utf8)
@@ -179,10 +201,10 @@ public struct Packer: Sendable {
                     // https://github.com/apple/llvm-project/blob/e716ff14c46490d2da6b240806c04e2beef01f40/llvm/include/llvm/Object/Archive.h#L33
                     // swiftlint:disable:previous line_length
                     if bytes != magic && bytes != thinMagic {
-                        try await packFile(srcName: "\(name).framework", dstName: "Frameworks/\(name).framework", sign: true)
+                        try await packFile(srcName: "\(name).framework", dstName: "\(frameworksPrefix)\(name).framework", sign: true)
                     }
                 case .library(let name):
-                    try await packFile(srcName: "lib\(name).dylib", dstName: "Frameworks/lib\(name).dylib", sign: true)
+                    try await packFile(srcName: "lib\(name).dylib", dstName: "\(frameworksPrefix)lib\(name).dylib", sign: true)
                 case .root(let source):
                     try await packFileToRoot(srcName: source)
                 }
@@ -194,33 +216,85 @@ public struct Packer: Sendable {
             }
         }
         group.addTask {
-            try await packFile(srcName: product.targetName, dstName: product.product)
+            try await packFile(srcName: product.targetName, dstName: executableDst)
         }
         group.addTask {
-            var info = product.infoPlist
+            let info = Packer.normalizeInfoPlist(
+                product.infoPlist,
+                productType: product.type,
+                triple: buildSettings.triple,
+                iconPath: product.iconPath
+            )
 
-            if product.type == .application {
-                let supportedPlatforms = Packer.cfBundleSupportedPlatforms(for: buildSettings.triple)
-                if supportedPlatforms != ["MacOSX"] {
-                    info["UIRequiredDeviceCapabilities"] = ["arm64"]
-                    info["LSRequiresIPhoneOS"] = true
-                }
-                info["CFBundleSupportedPlatforms"] = supportedPlatforms
-            }
-
-            if let iconPath = product.iconPath {
-                let iconName = URL(fileURLWithPath: iconPath).deletingPathExtension().lastPathComponent
-                info["CFBundleIconFile"] = iconName
-            }
-
-            let infoPath = outputURL.appendingPathComponent("Info.plist")
+            let infoPath = URL(fileURLWithPath: infoPlistRelPath, relativeTo: outputURL)
+            try? FileManager.default.createDirectory(at: infoPath.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encodedPlist = try PropertyListSerialization.data(
                 fromPropertyList: info,
                 format: .xml,
                 options: 0
             )
             try encodedPlist.write(to: infoPath)
+
+            if macOSApp {
+                let pkgInfoPath = outputURL.appendingPathComponent("Contents/PkgInfo")
+                try Data("\(product.type.fourCharCode)????".utf8).write(to: pkgInfoPath)
+            }
         }
+    }
+
+    static func isMacOS(triple: String) -> Bool {
+        cfBundleSupportedPlatforms(for: triple) == ["MacOSX"]
+    }
+
+    static func macOSMinimumSystemVersion(for triple: String) -> String {
+        let components = triple.split(separator: "-").map(String.init)
+        guard let appleIndex = components.firstIndex(of: "apple"),
+              components.indices.contains(appleIndex + 1) else {
+            return "14.0"
+        }
+        let osPart = components[appleIndex + 1]
+        let version = osPart.drop { !$0.isNumber }
+        return version.isEmpty ? "14.0" : String(version)
+    }
+
+    static func normalizeInfoPlist(
+        _ infoPlist: [String: Sendable],
+        productType: Plan.Product.ProductType,
+        triple: String,
+        iconPath: String?
+    ) -> [String: Sendable] {
+        var info = infoPlist
+
+        if productType == .application {
+            let supportedPlatforms = cfBundleSupportedPlatforms(for: triple)
+            if supportedPlatforms == ["MacOSX"] {
+                for iosOnlyKey in [
+                    "MinimumOSVersion",
+                    "UIDeviceFamily",
+                    "UILaunchScreen",
+                    "UISupportedInterfaceOrientations",
+                    "UISupportedInterfaceOrientations~ipad",
+                    "LSRequiresIPhoneOS",
+                    "UIRequiredDeviceCapabilities",
+                ] {
+                    info.removeValue(forKey: iosOnlyKey)
+                }
+                if info["LSMinimumSystemVersion"] == nil {
+                    info["LSMinimumSystemVersion"] = macOSMinimumSystemVersion(for: triple)
+                }
+            } else {
+                info["UIRequiredDeviceCapabilities"] = ["arm64"]
+                info["LSRequiresIPhoneOS"] = true
+            }
+            info["CFBundleSupportedPlatforms"] = supportedPlatforms
+        }
+
+        if let iconPath {
+            let iconName = URL(fileURLWithPath: iconPath).deletingPathExtension().lastPathComponent
+            info["CFBundleIconFile"] = iconName
+        }
+
+        return info
     }
 
     static func cfBundleSupportedPlatforms(for triple: String) -> [String] {
@@ -272,16 +346,19 @@ public struct Packer: Sendable {
 }
 
 extension Plan.Product {
-    fileprivate var linkerSettings: String {
+    fileprivate func linkerSettings(isMacOS: Bool) -> String {
         switch self.type {
-        case .application: """
+        case .application:
+            let rpath = isMacOS ? "@executable_path/../Frameworks" : "@executable_path/Frameworks"
+            return """
         [
             .unsafeFlags([
-                "-Xlinker", "-rpath", "-Xlinker", "@executable_path/Frameworks",
+                "-Xlinker", "-rpath", "-Xlinker", "\(rpath)",
             ]),
         ]
         """
-        case .appExtension: """
+        case .appExtension:
+            return """
         [
             // Link to Foundation framework which implements the _NSExtensionMain entrypoint
             .linkedFramework("Foundation"),
