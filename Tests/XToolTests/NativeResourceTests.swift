@@ -151,6 +151,30 @@ private func makeThinDylib(cpuType: UInt32 = 0x0100000C, platform: UInt32 = 2) -
     #expect(throws: Error.self) { try ResourceOutput.readRegularFile(symlinkPlist) }
 }
 
+@Test func emptyAssetCatalogWithoutAssetsCarSucceeds() async throws {
+    let directory = try TemporaryDirectory(name: "empty assets")
+    let root = directory.url
+    let fm = FileManager.default
+    let assetTool = root.appendingPathComponent("empty-actool")
+    try Data("""
+        #!/bin/sh
+        set -eu
+        test "$1" = --compile
+        test "$3" = --output-partial-info-plist
+        printf '%s' '<plist version="1.0"><dict></dict></plist>' > "$4"
+        """.utf8).write(to: assetTool)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: assetTool.path)
+    try fm.createDirectory(at: root.appendingPathComponent("Assets.xcassets"), withIntermediateDirectories: false)
+    let destination = try AppleBuildDestination.resolve(triple: "arm64-apple-ios-simulator", minimumOS: "16.0")
+    let host = PackSchema.OriginalHost(assetCatalogs: ["Assets.xcassets"])
+    let compiler = NativeResourceCompiler(destination: destination, module: "Demo", environment: [
+        "XTOOL_ACTOOL": assetTool.path,
+    ])
+    let result = try await compiler.compile(host, workingDir: root, temporaryDir: root)
+    #expect(result.copies.isEmpty)
+    #expect(result.partialInfoData != nil)
+}
+
 @Test(arguments: [DetectedFrameworkLinkage.static, .dynamic])
 func selectedFrameworkUsesDetectedLinkage(_ linkage: DetectedFrameworkLinkage) async throws {
     let directory = try TemporaryDirectory(name: "vendor")
