@@ -272,19 +272,25 @@ struct SDKBuilderTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeActool.path)
 
         let fakeX86Sim = hostBin.appending(path: "x86sim")
-        try "#!/bin/sh\nprintf 'X86SIM:%s\\n' \"$*\"\n".write(to: fakeX86Sim, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nprintf 'HOME=%s DATA=%s X86SIM:%s\\n' \"${HOME:-}\" \"${X86SIM_DATA:-}\" \"$*\"\n".write(to: fakeX86Sim, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeX86Sim.path)
 
+        let fakeHome = root.appending(path: "home").path
+        let fakeData = root.appending(path: "x86sim-data").path
         try SDKBuilder.installPlatformResourceToolShims(
             in: shimBin,
-            environment: ["PATH": "\(shimBin.path):\(hostBin.path):/usr/bin:/bin"]
+            environment: [
+                "PATH": "\(shimBin.path):\(hostBin.path):/usr/bin:/bin",
+                "HOME": fakeHome,
+                "X86SIM_DATA": fakeData,
+            ]
         )
 
         func runShim(_ name: String, args: [String]) throws -> String {
             let proc = Process()
             proc.executableURL = shimBin.appending(path: name)
             proc.arguments = args
-            // Simulate Swift Build's restricted task PATH with only shimBin + system dirs.
+            // Simulate Swift Build's restricted task environment with only shimBin + system dirs and unset HOME.
             proc.environment = ["PATH": "\(shimBin.path):/usr/bin:/bin"]
             let pipe = Pipe()
             proc.standardOutput = pipe
@@ -297,9 +303,9 @@ struct SDKBuilderTests {
         }
 
         #expect(try runShim("actool", args: ["--version"]) == "ACTOOL:--version")
-        #expect(try runShim("momc", args: ["Model.xcdatamodeld", "Model.momd"]) == "X86SIM:tool momc Model.xcdatamodeld Model.momd")
-        #expect(try runShim("ibtool", args: ["--compile", "Out.nib", "In.xib"]) == "X86SIM:tool ibtool --compile Out.nib In.xib")
-        #expect(try runShim("xcstringstool", args: ["compile", "Localizable.xcstrings"]) == "X86SIM:tool xcstringstool compile Localizable.xcstrings")
+        #expect(try runShim("momc", args: ["Model.xcdatamodeld", "Model.momd"]) == "HOME=\(fakeHome) DATA=\(fakeData) X86SIM:tool momc Model.xcdatamodeld Model.momd")
+        #expect(try runShim("ibtool", args: ["--compile", "Out.nib", "In.xib"]) == "HOME=\(fakeHome) DATA=\(fakeData) X86SIM:tool ibtool --compile Out.nib In.xib")
+        #expect(try runShim("xcstringstool", args: ["compile", "Localizable.xcstrings"]) == "HOME=\(fakeHome) DATA=\(fakeData) X86SIM:tool xcstringstool compile Localizable.xcstrings")
     }
 
     @Test func fullImportDisablesMacOSCodeSigningWithoutAffectingIOS() async throws {
