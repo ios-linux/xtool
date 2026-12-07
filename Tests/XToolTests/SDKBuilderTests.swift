@@ -252,6 +252,93 @@ struct SDKBuilderTests {
         }
     }
 
+    @Test func resourceToolShimsResolveUnderRestrictedSwiftBuildPath() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "SDKBuilderShimTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostBin = root.appending(path: "host-bin")
+        let shimBin = root.appending(path: "shim-bin")
+        try FileManager.default.createDirectory(at: hostBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: shimBin, withIntermediateDirectories: true)
+
+        let fakeActool = hostBin.appending(path: "actool")
+        try "#!/bin/sh\nprintf 'ACTOOL:%s\\n' \"$*\"\n".write(to: fakeActool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeActool.path)
+
+        let fakeX86Sim = hostBin.appending(path: "x86sim")
+        try "#!/bin/sh\nprintf 'X86SIM:%s\\n' \"$*\"\n".write(to: fakeX86Sim, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeX86Sim.path)
+
+        try SDKBuilder.installPlatformResourceToolShims(
+            in: shimBin,
+            environment: ["PATH": "\(shimBin.path):\(hostBin.path):/usr/bin:/bin"]
+        )
+
+        func runShim(_ name: String, args: [String]) throws -> String {
+            let proc = Process()
+            proc.executableURL = shimBin.appending(path: name)
+            proc.arguments = args
+            // Simulate Swift Build's restricted task PATH with only shimBin + system dirs.
+            proc.environment = ["PATH": "\(shimBin.path):/usr/bin:/bin"]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            try proc.run()
+            proc.waitUntilExit()
+            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            #expect(proc.terminationStatus == 0, "shim \(name) failed: \(output)")
+            return output.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        #expect(try runShim("actool", args: ["--version"]) == "ACTOOL:--version")
+        #expect(try runShim("momc", args: ["Model.xcdatamodeld", "Model.momd"]) == "X86SIM:tool momc Model.xcdatamodeld Model.momd")
+        #expect(try runShim("ibtool", args: ["--compile", "Out.nib", "In.xib"]) == "X86SIM:tool ibtool --compile Out.nib In.xib")
+        #expect(try runShim("xcstringstool", args: ["compile", "Localizable.xcstrings"]) == "X86SIM:tool xcstringstool compile Localizable.xcstrings")
+    }
+
+    @Test func fullImportDisablesMacOSCodeSigningWithoutAffectingIOS() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        for platform in ["iPhoneOS", "iPhoneSimulator", "MacOSX"] {
+            try fixture.addSDK(platform, withAlias: true, withManifest: true)
+        }
+
+        _ = try await fixture.importDeveloper(mode: .buildSlim)
+
+        let macManifestURL = fixture.output.appending(path: "\(fixture.macPlatformPath)/Info.plist")
+        let macManifest = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: macManifestURL),
+            format: nil
+        ) as? [String: Any]
+        let macDefaults = macManifest?["DefaultProperties"] as? [String: Any]
+        #expect(macDefaults?["CODE_SIGNING_ALLOWED"] as? String == "NO")
+        #expect(macDefaults?["CODE_SIGNING_REQUIRED"] as? String == "NO")
+
+        let macSDK = fixture.output.appending(path: fixture.sdkPath("MacOSX"))
+        let macPlist = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: macSDK.appending(path: "SDKSettings.plist")),
+            format: nil
+        ) as? [String: Any]
+        let macCustomPlist = macPlist?["CustomProperties"] as? [String: Any]
+        #expect(macCustomPlist?["CODE_SIGNING_ALLOWED"] as? String == "NO")
+        #expect(macCustomPlist?["CODE_SIGNING_REQUIRED"] as? String == "NO")
+
+        let macJSON = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: macSDK.appending(path: "SDKSettings.json"))
+        ) as? [String: Any]
+        let macCustomJSON = macJSON?["CustomProperties"] as? [String: Any]
+        #expect(macCustomJSON?["CODE_SIGNING_ALLOWED"] as? String == "NO")
+        #expect(macCustomJSON?["CODE_SIGNING_REQUIRED"] as? String == "NO")
+
+        let iosManifestURL = fixture.output.appending(path: "Developer/Platforms/iPhoneOS.platform/Info.plist")
+        let iosManifest = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: iosManifestURL),
+            format: nil
+        ) as? [String: Any]
+        let iosDefaults = iosManifest?["DefaultProperties"] as? [String: Any]
+        #expect(iosDefaults?["CODE_SIGNING_ALLOWED"] == nil)
+    }
+
     @Test func normalImportRequiresMacOSSDK() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
