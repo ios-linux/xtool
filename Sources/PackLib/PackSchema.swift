@@ -111,6 +111,7 @@ public struct PackSchemaBase: Codable, Sendable {
         public var stringsOverrides: [String: String]?
         public var processedResourcesDirectory: String?
         public var bridgingHeader: String?
+        public var prefixHeader: String?
         public var infoPath: String?
         public var xcodegenSpecPath: String?
         public var xcodegenTarget: String?
@@ -147,6 +148,7 @@ public struct PackSchemaBase: Codable, Sendable {
             stringsOverrides: [String: String]? = nil,
             processedResourcesDirectory: String? = nil,
             bridgingHeader: String? = nil,
+            prefixHeader: String? = nil,
             infoPath: String? = nil,
             xcodegenSpecPath: String? = nil,
             xcodegenTarget: String? = nil,
@@ -182,6 +184,7 @@ public struct PackSchemaBase: Codable, Sendable {
             self.stringsOverrides = stringsOverrides
             self.processedResourcesDirectory = processedResourcesDirectory
             self.bridgingHeader = bridgingHeader
+            self.prefixHeader = prefixHeader
             self.infoPath = infoPath
             self.xcodegenSpecPath = xcodegenSpecPath
             self.xcodegenTarget = xcodegenTarget

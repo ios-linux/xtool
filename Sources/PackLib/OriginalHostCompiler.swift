@@ -13,6 +13,7 @@ public struct OriginalHostCompiler: Sendable {
         public let swiftSources: [URL]
         public let objcSources: [URL]
         public let bridgingHeader: URL?
+        public let prefixHeader: URL?
         public let frameworks: [StagedFramework]
         public let swiftLanguageMode: String
         public let swiftDefines: [String]
@@ -33,6 +34,7 @@ public struct OriginalHostCompiler: Sendable {
             swiftSources: [URL],
             objcSources: [URL] = [],
             bridgingHeader: URL? = nil,
+            prefixHeader: URL? = nil,
             frameworks: [StagedFramework] = [],
             swiftLanguageMode: String = "5",
             swiftDefines: [String] = [],
@@ -51,6 +53,7 @@ public struct OriginalHostCompiler: Sendable {
             self.swiftSources = swiftSources
             self.objcSources = objcSources
             self.bridgingHeader = bridgingHeader
+            self.prefixHeader = prefixHeader
             self.frameworks = frameworks
             self.swiftLanguageMode = swiftLanguageMode
             self.swiftDefines = swiftDefines
@@ -99,6 +102,9 @@ public struct OriginalHostCompiler: Sendable {
         args += request.configuration == .release ? ["-O"] : ["-Onone", "-g"]
         if let bridgingHeader = request.bridgingHeader {
             args += ["-import-objc-header", bridgingHeader.path]
+        }
+        if let prefixHeader = request.prefixHeader {
+            args += ["-Xcc", "-include", "-Xcc", prefixHeader.path]
         }
         args += request.swiftDefines.flatMap { ["-D", $0] }
         let subFrameworks = URL(fileURLWithPath: sdkRoot).appendingPathComponent("System/Library/SubFrameworks")
@@ -315,6 +321,9 @@ public struct OriginalHostCompiler: Sendable {
             if frameworkSearchDirs.insert(parent).inserted {
                 args += ["-F", parent]
             }
+        }
+        if let prefixHeader = request.prefixHeader {
+            args += ["-include", prefixHeader.path]
         }
         args += request.extraObjCFlags
         if request.symbolObjectsDirectory != nil { args.append("-g") }

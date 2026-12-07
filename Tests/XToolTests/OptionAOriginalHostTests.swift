@@ -905,6 +905,7 @@ import Yams
         - App/Main.swift
         - App/Crypto/Bridge.m
       bridgingHeader: App/MixedHostApp-Bridging-Header.h
+      prefixHeader: App/Prefix.pch
       headerSearchPaths:
         - App
         - App/Crypto
@@ -913,6 +914,7 @@ import Yams
     """
     let base = try YAMLDecoder().decode(PackSchemaBase.self, from: Data(v2YAML.utf8))
     let schema = try PackSchema(validating: base)
+    #expect(schema.host?.prefixHeader == "App/Prefix.pch")
     #expect(schema.host?.headerSearchPaths == ["App", "App/Crypto"])
     #expect(schema.host?.extraObjCFlags == ["-DQUAL_OBJC=1"])
 
@@ -934,6 +936,7 @@ import Yams
         swiftSources: [URL(fileURLWithPath: "/work/App/Main.swift")],
         objcSources: [URL(fileURLWithPath: "/work/App/Crypto/Bridge.m")],
         bridgingHeader: URL(fileURLWithPath: "/work/App/MixedHostApp-Bridging-Header.h"),
+        prefixHeader: URL(fileURLWithPath: "/work/App/Prefix.pch"),
         frameworks: [staged],
         headerSearchPaths: [hdr1, hdr2, hdr1],
         extraObjCFlags: ["-DQUAL_OBJC=1"],
@@ -950,6 +953,9 @@ import Yams
     let xccF = zip(swiftArgs, zip(swiftArgs.dropFirst(), zip(swiftArgs.dropFirst(2), swiftArgs.dropFirst(3))))
         .contains { $0 == "-Xcc" && $1.0 == "-F" && $1.1.0 == "-Xcc" && $1.1.1 == "/opt/staged" }
     #expect(xccF)
+    let xccPch = zip(swiftArgs, zip(swiftArgs.dropFirst(), zip(swiftArgs.dropFirst(2), swiftArgs.dropFirst(3))))
+        .contains { $0 == "-Xcc" && $1.0 == "-include" && $1.1.0 == "-Xcc" && $1.1.1 == "/work/App/Prefix.pch" }
+    #expect(xccPch)
     // Deduplicated headerSearchPaths must reach Clang importer via -Xcc -I.
     let xccI1 = zip(swiftArgs, zip(swiftArgs.dropFirst(), zip(swiftArgs.dropFirst(2), swiftArgs.dropFirst(3))))
         .filter { $0 == "-Xcc" && $1.0 == "-I" && $1.1.0 == "-Xcc" && $1.1.1 == "/work/App" }
@@ -965,8 +971,10 @@ import Yams
     let hasI1 = zip(objcArgs, objcArgs.dropFirst()).contains { $0 == "-I" && $1 == "/work/App" }
     let hasI2 = zip(objcArgs, objcArgs.dropFirst()).contains { $0 == "-I" && $1 == "/work/App/Crypto" }
     let hasF = zip(objcArgs, objcArgs.dropFirst()).contains { $0 == "-F" && $1 == "/opt/staged" }
+    let hasInclude = zip(objcArgs, objcArgs.dropFirst()).contains { $0 == "-include" && $1 == "/work/App/Prefix.pch" }
     #expect(hasI1)
     #expect(hasI2)
     #expect(hasF)
+    #expect(hasInclude)
     #expect(objcArgs.contains("-DQUAL_OBJC=1"))
 }
