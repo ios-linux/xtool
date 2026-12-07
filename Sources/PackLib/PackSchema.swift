@@ -455,10 +455,92 @@ public struct PackSchema: Sendable {
         orgID: "com.example"
     ))
 
+    public init(yamlData data: Data) throws {
+        let base = try YAMLDecoder().decode(PackSchemaBase.self, from: data)
+        try Self.validateKnownKeys(in: data, version: base.version)
+        try self.init(validating: base)
+    }
+
     public init(url: URL) async throws {
         let data = try await Data(reading: url)
-        let base = try YAMLDecoder().decode(PackSchemaBase.self, from: data)
-        try self.init(validating: base)
+        try self.init(yamlData: data)
+    }
+
+    private static let allowedTopLevelKeys: Set<String> = [
+        "version", "orgID", "bundleID", "product", "infoPath", "entitlementsPath",
+        "iconPath", "resources", "extensions", "skipLSP", "host", "frameworks",
+        "resourceMappings",
+    ]
+
+    private static let allowedHostKeys: Set<String> = [
+        "project", "target", "moduleName", "executableName", "sources",
+        "assetCatalogs", "appIcon", "storyboards", "stringsFiles", "stringsOverrides",
+        "processedResourcesDirectory", "bridgingHeader", "prefixHeader", "infoPath",
+        "xcodegenSpecPath", "xcodegenTarget", "infoDefaults", "infoOverrides",
+        "entitlementsPath", "entitlementsOverrides", "simulatorEntitlementsOverrides",
+        "deploymentTarget", "marketingVersion", "buildVersion", "emitDSYM",
+        "swiftLanguageMode", "swiftDefines", "debugSwiftDefines", "releaseSwiftDefines",
+        "linkedFrameworks", "linkedLibraries", "headerSearchPaths", "extraObjCFlags",
+        "extraSwiftFlags", "extraLinkerFlags",
+    ]
+
+    private static let allowedFrameworkKeys: Set<String> = [
+        "producer", "root", "wrapper", "module", "name", "bundleID", "linkage",
+        "xcframeworkPath", "frameworkPath", "gradleTask", "gradleArgs", "preLinkTasks",
+        "preLinkGradleArgs", "linkGradleArgs", "retryTransientRepoFailures",
+        "composeResourcesTask", "composeResourcesPath",
+    ]
+
+    private static let allowedResourceMappingKeys: Set<String> = [
+        "source", "destination", "optional",
+    ]
+
+    private static let allowedExtensionKeys: Set<String> = [
+        "product", "bundleID", "infoPath", "resources", "entitlementsPath",
+    ]
+
+    private static func rejectUnknownKeys(
+        in dict: [String: Any],
+        allowed: Set<String>,
+        prefix: String,
+        version: PackSchemaBase.Version
+    ) throws {
+        let unknown = dict.keys.filter { !allowed.contains($0) }.sorted()
+        if let first = unknown.first {
+            let path = prefix.isEmpty ? first : "\(prefix).\(first)"
+            throw StringError("xtool.yml: unknown key '\(path)' is not supported by schema v\(version.rawValue).")
+        }
+    }
+
+    private static func validateKnownKeys(in data: Data, version: PackSchemaBase.Version) throws {
+        guard let text = String(data: data, encoding: .utf8),
+              let root = try Yams.load(yaml: text) as? [String: Any] else {
+            return
+        }
+        try rejectUnknownKeys(in: root, allowed: allowedTopLevelKeys, prefix: "", version: version)
+        if let host = root["host"] as? [String: Any] {
+            try rejectUnknownKeys(in: host, allowed: allowedHostKeys, prefix: "host", version: version)
+        }
+        if let frameworks = root["frameworks"] as? [[String: Any]] {
+            for (idx, fw) in frameworks.enumerated() {
+                try rejectUnknownKeys(in: fw, allowed: allowedFrameworkKeys, prefix: "frameworks[\(idx)]", version: version)
+            }
+        }
+        if let mappings = root["resourceMappings"] as? [[String: Any]] {
+            for (idx, mapping) in mappings.enumerated() {
+                try rejectUnknownKeys(
+                    in: mapping,
+                    allowed: allowedResourceMappingKeys,
+                    prefix: "resourceMappings[\(idx)]",
+                    version: version
+                )
+            }
+        }
+        if let extensions = root["extensions"] as? [[String: Any]] {
+            for (idx, ext) in extensions.enumerated() {
+                try rejectUnknownKeys(in: ext, allowed: allowedExtensionKeys, prefix: "extensions[\(idx)]", version: version)
+            }
+        }
     }
 
     public subscript<Subject>(dynamicMember keyPath: KeyPath<PackSchemaBase, Subject>) -> Subject {

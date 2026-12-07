@@ -175,6 +175,38 @@ private func makeThinDylib(cpuType: UInt32 = 0x0100000C, platform: UInt32 = 2) -
     #expect(result.partialInfoData != nil)
 }
 
+@Test func unknownManifestKeysFailFastWithKeyPath() throws {
+    let badHostYAML = """
+    version: 2
+    bundleID: com.example.strict
+    product: StrictApp
+    host:
+      sources:
+        - App/Main.swift
+      scriptPhases:
+        - name: build-marker
+          script: "echo hi"
+    """
+    do {
+        _ = try PackSchema(yamlData: Data(badHostYAML.utf8))
+        Issue.record("Expected unknown key host.scriptPhases to be rejected")
+    } catch {
+        #expect(String(describing: error).contains("host.scriptPhases"))
+    }
+
+    let badTopYAML = """
+    version: 1
+    orgID: com.example
+    unsupportedTopKey: true
+    """
+    do {
+        _ = try PackSchema(yamlData: Data(badTopYAML.utf8))
+        Issue.record("Expected unknown top-level key to be rejected")
+    } catch {
+        #expect(String(describing: error).contains("unsupportedTopKey"))
+    }
+}
+
 @Test(arguments: [DetectedFrameworkLinkage.static, .dynamic])
 func selectedFrameworkUsesDetectedLinkage(_ linkage: DetectedFrameworkLinkage) async throws {
     let directory = try TemporaryDirectory(name: "vendor")
