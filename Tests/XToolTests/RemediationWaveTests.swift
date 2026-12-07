@@ -191,4 +191,40 @@ struct RemediationWaveTests {
             "/tmp/work/App.dmg",
         ])
     }
+
+    @Test func signCommandResolvesBundleExecutableForVerification() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "xtool-sign-verify-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let macApp = root.appending(path: "Probe.app", directoryHint: .isDirectory)
+        let macExecDir = macApp.appending(path: "Contents/MacOS", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: macExecDir, withIntermediateDirectories: true)
+        let macExec = macExecDir.appending(path: "Probe")
+        try Data([0xCF, 0xFA, 0xED, 0xFE]).write(to: macExec)
+        let plist = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleExecutable": "Probe"],
+            format: .xml,
+            options: 0
+        )
+        try plist.write(to: macApp.appending(path: "Contents/Info.plist"))
+        #expect(SignCommand.resolveVerificationTarget(for: macApp) == macExec)
+
+        let iosApp = root.appending(path: "Mobile.app", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: iosApp, withIntermediateDirectories: true)
+        let iosExec = iosApp.appending(path: "Mobile")
+        try Data([0xCF, 0xFA, 0xED, 0xFE]).write(to: iosExec)
+        let iosPlist = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleExecutable": "Mobile"],
+            format: .xml,
+            options: 0
+        )
+        try iosPlist.write(to: iosApp.appending(path: "Info.plist"))
+        #expect(SignCommand.resolveVerificationTarget(for: iosApp) == iosExec)
+    }
+
+    @Test func sdkBuilderPinsForkedOpenAppleMacrosVersion() {
+        #expect(SDKBuilder.oamVersion == "1.5.0-x86sim.1")
+    }
 }

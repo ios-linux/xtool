@@ -81,8 +81,8 @@ struct SDKBuilder {
 
     // tag from https://github.com/xtool-org/darwin-tools-linux-llvm
     static let darwinToolsVersion = "1.1.0"
-    // tag from https://github.com/xtool-org/OpenAppleMacros
-    static let oamVersion = "1.4.1"
+    // tag from https://github.com/ios-linux/OpenAppleMacros
+    static let oamVersion = "1.5.0-x86sim.1"
 
     static var currentSDKVersion: String {
         """
@@ -431,7 +431,7 @@ struct SDKBuilder {
 
     private func installMacros(in output: URL) async throws {
         let url = URL(string: """
-        https://github.com/xtool-org/OpenAppleMacros/releases/download/\
+        https://github.com/ios-linux/OpenAppleMacros/releases/download/\
         v\(Self.oamVersion)/OpenAppleMacrosServer-\(arch.rawValue).tar.gz
         """)!
         let macrosDir = output.appendingPathComponent("OpenAppleMacros")

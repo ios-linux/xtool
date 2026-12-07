@@ -139,16 +139,52 @@ struct SignCommand: AsyncParsableCommand {
     }
 
     private func verifySignature(targetURL: URL) async throws {
+        let verifyTarget = Self.resolveVerificationTarget(for: targetURL)
         if let binary = Self.resolveRCodesignBinary() {
             try await Subprocess.run(
                 .path(FilePath(binary)),
-                arguments: ["verify", targetURL.path],
+                arguments: ["verify", verifyTarget.path],
                 output: .currentStandardOutput,
                 error: .currentStandardError
             ).checkSuccess()
             return
         }
-        _ = try await d.signer.analyze(executable: targetURL)
+        _ = try await d.signer.analyze(executable: verifyTarget)
+    }
+
+    /// Resolves the main Mach-O executable for `.app`/`.framework` bundle directories because
+    /// `rcodesign verify` only accepts Mach-O binaries or `.dmg` files, not bundle directories.
+    package static func resolveVerificationTarget(for targetURL: URL) -> URL {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: targetURL.path, isDirectory: &isDir),
+              isDir.boolValue else {
+            return targetURL
+        }
+        let macOSInfo = targetURL.appendingPathComponent("Contents/Info.plist")
+        if let execName = bundleExecutableName(fromInfoPlist: macOSInfo) {
+            let macOSExec = targetURL.appendingPathComponent("Contents/MacOS/\(execName)")
+            if FileManager.default.fileExists(atPath: macOSExec.path) {
+                return macOSExec
+            }
+        }
+        let iosInfo = targetURL.appendingPathComponent("Info.plist")
+        if let execName = bundleExecutableName(fromInfoPlist: iosInfo) {
+            let iosExec = targetURL.appendingPathComponent(execName)
+            if FileManager.default.fileExists(atPath: iosExec.path) {
+                return iosExec
+            }
+        }
+        return targetURL
+    }
+
+    private static func bundleExecutableName(fromInfoPlist plistURL: URL) -> String? {
+        guard let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let name = plist["CFBundleExecutable"] as? String,
+              !name.isEmpty else {
+            return nil
+        }
+        return name
     }
 
     // swiftlint:disable:next function_parameter_count
