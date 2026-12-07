@@ -259,7 +259,7 @@ public struct Packer: Sendable {
 
     static func normalizeInfoPlist(
         _ infoPlist: [String: Sendable],
-        productType: Plan.Product.ProductType,
+        productType: Plan.ProductType,
         triple: String,
         iconPath: String?
     ) -> [String: Sendable] {
