@@ -24,3 +24,73 @@ import Testing
     #expect(Packer.swiftBuildProductsPath(configuration: "Debug", triple: "arm64-apple-tvos-simulator") == "out/Products/Debug-appletvsimulator")
     #expect(Packer.swiftBuildProductsPath(configuration: "Debug", triple: "arm64-apple-watchos") == "out/Products/Debug-watchos")
 }
+
+@Test func mergeUserInfoPlistExpandsXcodeVariables() throws {
+    let base: [String: Sendable] = [
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleVersion": "1",
+        "CFBundleShortVersionString": "1.0.0",
+        "CFBundleIdentifier": "com.example.vlckitprobe",
+        "CFBundleName": "VLCKitProbeLib",
+        "CFBundleExecutable": "VLCKitProbeLib",
+        "CFBundlePackageType": "APPL",
+    ]
+    let userInfo: [String: Sendable] = [
+        "CFBundleExecutable": "$(EXECUTABLE_NAME)",
+        "CFBundleIdentifier": "${PRODUCT_BUNDLE_IDENTIFIER}",
+        "CFBundleName": "$(PRODUCT_NAME)",
+        "CFBundlePackageType": "$(PRODUCT_BUNDLE_PACKAGE_TYPE)",
+        "CFBundleDevelopmentRegion": "$(DEVELOPMENT_LANGUAGE)",
+        "CFBundleShortVersionString": "$(MARKETING_VERSION)",
+        "CFBundleVersion": "$(CURRENT_PROJECT_VERSION)",
+        "CFBundleURLTypes": [
+            [
+                "CFBundleURLName": "$(PRODUCT_BUNDLE_IDENTIFIER:rfc1034identifier)",
+                "CFBundleURLSchemes": ["$(PRODUCT_NAME:rfc1034identifier)"],
+            ] as [String: Sendable],
+        ] as [Sendable],
+    ]
+
+    let merged = try Planner.mergeUserInfoPlist(
+        base: base,
+        userInfo: userInfo,
+        product: "VLCKitProbeLib",
+        bundleID: "com.example.vlckitprobe",
+        packageType: "APPL"
+    )
+
+    #expect(merged["CFBundleExecutable"] as? String == "VLCKitProbeLib")
+    #expect(merged["CFBundleIdentifier"] as? String == "com.example.vlckitprobe")
+    #expect(merged["CFBundleName"] as? String == "VLCKitProbeLib")
+    #expect(merged["CFBundlePackageType"] as? String == "APPL")
+    #expect(merged["CFBundleDevelopmentRegion"] as? String == "en")
+    #expect(merged["CFBundleShortVersionString"] as? String == "1.0.0")
+    #expect(merged["CFBundleVersion"] as? String == "1")
+
+    let urlTypes = try #require(merged["CFBundleURLTypes"] as? [Any])
+    let firstURLType = try #require(urlTypes.first as? [String: Any])
+    #expect(firstURLType["CFBundleURLName"] as? String == "com.example.vlckitprobe")
+    let schemes = try #require(firstURLType["CFBundleURLSchemes"] as? [Any]).compactMap { $0 as? String }
+    #expect(schemes == ["VLCKitProbeLib"])
+}
+
+@Test func mergeUserInfoPlistRejectsUnresolvedXcodeVariable() throws {
+    let base: [String: Sendable] = [
+        "CFBundleExecutable": "App",
+        "CFBundleIdentifier": "com.example.app",
+    ]
+    let userInfo: [String: Sendable] = [
+        "CFBundleExecutable": "$(EXECUTABLE_NAME)",
+        "CustomKey": "$(UNKNOWN_CUSTOM_SETTING)",
+    ]
+
+    #expect(throws: Error.self) {
+        _ = try Planner.mergeUserInfoPlist(
+            base: base,
+            userInfo: userInfo,
+            product: "App",
+            bundleID: "com.example.app",
+            packageType: "APPL"
+        )
+    }
+}

@@ -200,7 +200,13 @@ public struct Planner: Sendable {
             let data = try await Data(reading: URL(fileURLWithPath: plist))
             let info = try PropertyListSerialization.propertyList(from: data, format: nil)
             if let info = info as? [String: Sendable] {
-                infoPlist.merge(info, uniquingKeysWith: { $1 })
+                infoPlist = try Self.mergeUserInfoPlist(
+                    base: infoPlist,
+                    userInfo: info,
+                    product: library.name,
+                    bundleID: bundleID,
+                    packageType: type.fourCharCode
+                )
             } else {
                 throw StringError("Info.plist has invalid format: expected a dictionary.")
             }
@@ -216,6 +222,143 @@ public struct Planner: Sendable {
             iconPath: iconPath,
             entitlementsPath: entitlementsPath
         )
+    }
+
+    static func mergeUserInfoPlist(
+        base: [String: Sendable],
+        userInfo: [String: Sendable],
+        product: String,
+        bundleID: String,
+        packageType: String
+    ) throws -> [String: Sendable] {
+        func literalString(_ value: Sendable?) -> String? {
+            guard let str = value as? String,
+                  Self.firstUnresolvedXcodeVariable(in: str) == nil else {
+                return nil
+            }
+            return str
+        }
+
+        let devLanguage = literalString(userInfo["CFBundleDevelopmentRegion"])
+            ?? (base["CFBundleDevelopmentRegion"] as? String)
+            ?? "en"
+        let marketingVersion = literalString(userInfo["CFBundleShortVersionString"])
+            ?? (base["CFBundleShortVersionString"] as? String)
+            ?? "1.0.0"
+        let buildVersion = literalString(userInfo["CFBundleVersion"])
+            ?? (base["CFBundleVersion"] as? String)
+            ?? "1"
+        let moduleName = Self.c99Identifier(product)
+
+        var variables: [String: String] = [
+            "PRODUCT_NAME": product,
+            "EXECUTABLE_NAME": product,
+            "PRODUCT_BUNDLE_NAME": product,
+            "PRODUCT_MODULE_NAME": moduleName,
+            "PRODUCT_BUNDLE_IDENTIFIER": bundleID,
+            "DEVELOPMENT_LANGUAGE": devLanguage,
+            "MARKETING_VERSION": marketingVersion,
+            "CURRENT_PROJECT_VERSION": buildVersion,
+            "PRODUCT_BUNDLE_PACKAGE_TYPE": packageType,
+            "INFOPLIST_KEY_CFBundleDisplayName": product,
+        ]
+        for (key, value) in variables {
+            variables["\(key):rfc1034identifier"] = Self.rfc1034Identifier(value)
+            variables["\(key):c99extidentifier"] = Self.c99Identifier(value)
+        }
+
+        var merged = base
+        for (key, rawValue) in userInfo {
+            let expanded = Self.expandPlistValue(rawValue, variables: variables)
+            if let unresolved = Self.findUnresolvedXcodeVariable(in: expanded) {
+                throw StringError(
+                    "Unresolved build setting '\(unresolved)' in Info.plist key '\(key)'."
+                )
+            }
+            merged[key] = expanded
+        }
+        return merged
+    }
+
+    private static func expandPlistValue(_ value: Sendable, variables: [String: String]) -> Sendable {
+        if let str = value as? String {
+            return (BundleAssembler.expandXcodeVariables(str, variables: variables) as? String) ?? str
+        }
+        if let arr = value as? [Sendable] {
+            return arr.map { expandPlistValue($0, variables: variables) }
+        }
+        if let dict = value as? [String: Sendable] {
+            return dict.mapValues { expandPlistValue($0, variables: variables) }
+        }
+        return value
+    }
+
+    private static func findUnresolvedXcodeVariable(in value: Any) -> String? {
+        if let str = value as? String {
+            return firstUnresolvedXcodeVariable(in: str)
+        }
+        if let arr = value as? [Any] {
+            for item in arr {
+                if let unresolved = findUnresolvedXcodeVariable(in: item) {
+                    return unresolved
+                }
+            }
+            return nil
+        }
+        if let dict = value as? [String: Any] {
+            for key in dict.keys.sorted() {
+                if let nested = dict[key], let unresolved = findUnresolvedXcodeVariable(in: nested) {
+                    return unresolved
+                }
+            }
+            return nil
+        }
+        return nil
+    }
+
+    private static func firstUnresolvedXcodeVariable(in string: String) -> String? {
+        var idx = string.startIndex
+        while idx < string.endIndex {
+            guard string[idx] == "$" else {
+                idx = string.index(after: idx)
+                continue
+            }
+            let next = string.index(after: idx)
+            guard next < string.endIndex else { break }
+            let closer: Character
+            if string[next] == "(" {
+                closer = ")"
+            } else if string[next] == "{" {
+                closer = "}"
+            } else {
+                idx = next
+                continue
+            }
+            let nameStart = string.index(after: next)
+            if let nameEnd = string[nameStart...].firstIndex(of: closer), nameEnd > nameStart {
+                let candidate = String(string[nameStart..<nameEnd])
+                let valid = candidate.allSatisfy { ch in
+                    ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == ":" || ch == "." || ch == "-")
+                }
+                if valid {
+                    return candidate
+                }
+            }
+            idx = next
+        }
+        return nil
+    }
+
+    private static func rfc1034Identifier(_ input: String) -> String {
+        String(input.map { ch in
+            (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == ".")) ? ch : "-"
+        })
+    }
+
+    private static func c99Identifier(_ input: String) -> String {
+        String(input.map { ch in
+            (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_")) ? ch : "_"
+        })
     }
 
     private func dumpDependencies() async throws -> PackageDependency {
