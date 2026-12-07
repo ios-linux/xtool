@@ -31,6 +31,8 @@ private struct XToolCommand: AsyncParsableCommand {
                 subcommands: [
                     NewCommand.self,
                     DevCommand.self,
+                    SignCommand.self,
+                    DMGCommand.self,
                     DSCommand.self,
                 ]
             ),
