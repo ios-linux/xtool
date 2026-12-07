@@ -31,6 +31,27 @@ public enum DetectedFrameworkLinkage: String, Sendable, Codable, Equatable {
     case dynamic
 }
 
+/// Compiled Swift Export modules and static archives produced from a Kotlin/Native
+/// Swift Export target (Kotlin 2.5+) for direct import and linking into an Apple host (#41).
+public struct SwiftExportArtifacts: Sendable, Codable, Equatable {
+    public let staticLibraries: [URL]
+    public let moduleSearchPaths: [URL]
+    public let moduleMapPaths: [URL]
+    public let headerSearchPaths: [URL]
+
+    public init(
+        staticLibraries: [URL],
+        moduleSearchPaths: [URL] = [],
+        moduleMapPaths: [URL] = [],
+        headerSearchPaths: [URL] = []
+    ) {
+        self.staticLibraries = staticLibraries
+        self.moduleSearchPaths = moduleSearchPaths
+        self.moduleMapPaths = moduleMapPaths
+        self.headerSearchPaths = headerSearchPaths
+    }
+}
+
 /// Materialized framework input produced by Gradle or supplied as a prebuilt artifact.
 public struct StagedFramework: Sendable, Codable, Equatable {
     public let name: String
@@ -38,19 +59,22 @@ public struct StagedFramework: Sendable, Codable, Equatable {
     public let bundleID: String
     public let linkage: DetectedFrameworkLinkage
     public let composeResourcesURL: URL?
+    public let swiftExport: SwiftExportArtifacts?
 
     public init(
         name: String,
         frameworkURL: URL,
         bundleID: String,
         linkage: DetectedFrameworkLinkage,
-        composeResourcesURL: URL? = nil
+        composeResourcesURL: URL? = nil,
+        swiftExport: SwiftExportArtifacts? = nil
     ) {
         self.name = name
         self.frameworkURL = frameworkURL
         self.bundleID = bundleID
         self.linkage = linkage
         self.composeResourcesURL = composeResourcesURL
+        self.swiftExport = swiftExport
     }
 }
 

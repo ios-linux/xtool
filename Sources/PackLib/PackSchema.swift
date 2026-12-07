@@ -98,6 +98,11 @@ public struct PackSchemaBase: Codable, Sendable {
         case dynamic
     }
 
+    public enum FrameworkArtifactKind: String, Codable, Sendable {
+        case framework
+        case swiftExport
+    }
+
     public struct OriginalHost: Codable, Sendable, Equatable {
         public var project: String?
         public var target: String?
@@ -224,6 +229,7 @@ public struct PackSchemaBase: Codable, Sendable {
 
     public struct FrameworkConfig: Codable, Sendable, Equatable {
         public var producer: FrameworkProducerKind
+        public var artifactKind: FrameworkArtifactKind?
         public var root: String?
         public var wrapper: String?
         public var module: String?
@@ -232,6 +238,9 @@ public struct PackSchemaBase: Codable, Sendable {
         public var linkage: FrameworkLinkageMode?
         public var xcframeworkPath: String?
         public var frameworkPath: String?
+        public var staticLibraryPath: String?
+        public var swiftModulesDir: String?
+        public var cHeadersDir: String?
         public var gradleTask: String?
         public var gradleArgs: [String]?
         public var preLinkTasks: [String]?
@@ -243,6 +252,7 @@ public struct PackSchemaBase: Codable, Sendable {
 
         public init(
             producer: FrameworkProducerKind,
+            artifactKind: FrameworkArtifactKind? = nil,
             root: String? = nil,
             wrapper: String? = nil,
             module: String? = nil,
@@ -251,6 +261,9 @@ public struct PackSchemaBase: Codable, Sendable {
             linkage: FrameworkLinkageMode? = nil,
             xcframeworkPath: String? = nil,
             frameworkPath: String? = nil,
+            staticLibraryPath: String? = nil,
+            swiftModulesDir: String? = nil,
+            cHeadersDir: String? = nil,
             gradleTask: String? = nil,
             gradleArgs: [String]? = nil,
             preLinkTasks: [String]? = nil,
@@ -261,6 +274,7 @@ public struct PackSchemaBase: Codable, Sendable {
             composeResourcesPath: String? = nil
         ) {
             self.producer = producer
+            self.artifactKind = artifactKind
             self.root = root
             self.wrapper = wrapper
             self.module = module
@@ -269,6 +283,9 @@ public struct PackSchemaBase: Codable, Sendable {
             self.linkage = linkage
             self.xcframeworkPath = xcframeworkPath
             self.frameworkPath = frameworkPath
+            self.staticLibraryPath = staticLibraryPath
+            self.swiftModulesDir = swiftModulesDir
+            self.cHeadersDir = cHeadersDir
             self.gradleTask = gradleTask
             self.gradleArgs = gradleArgs
             self.preLinkTasks = preLinkTasks
@@ -420,6 +437,12 @@ public struct PackSchema: Sendable {
     }
 
     private static func validateFrameworkPath(_ fw: FrameworkConfig) throws {
+        if fw.artifactKind == .swiftExport {
+            if fw.producer == .prebuilt && (fw.staticLibraryPath ?? "").isEmpty {
+                throw StringError("Prebuilt swiftExport framework requires staticLibraryPath.")
+            }
+            return
+        }
         if let path = fw.xcframeworkPath {
             guard fw.producer == .prebuilt, fw.frameworkPath == nil, path.hasSuffix(".xcframework") else {
                 throw StringError("xcframeworkPath requires a prebuilt .xcframework and excludes frameworkPath.")
@@ -485,10 +508,10 @@ public struct PackSchema: Sendable {
     ]
 
     private static let allowedFrameworkKeys: Set<String> = [
-        "producer", "root", "wrapper", "module", "name", "bundleID", "linkage",
-        "xcframeworkPath", "frameworkPath", "gradleTask", "gradleArgs", "preLinkTasks",
-        "preLinkGradleArgs", "linkGradleArgs", "retryTransientRepoFailures",
-        "composeResourcesTask", "composeResourcesPath",
+        "producer", "artifactKind", "root", "wrapper", "module", "name", "bundleID", "linkage",
+        "xcframeworkPath", "frameworkPath", "staticLibraryPath", "swiftModulesDir", "cHeadersDir",
+        "gradleTask", "gradleArgs", "preLinkTasks", "preLinkGradleArgs", "linkGradleArgs",
+        "retryTransientRepoFailures", "composeResourcesTask", "composeResourcesPath",
     ]
 
     private static let allowedResourceMappingKeys: Set<String> = [

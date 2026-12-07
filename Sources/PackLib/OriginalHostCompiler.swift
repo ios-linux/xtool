@@ -117,13 +117,34 @@ public struct OriginalHostCompiler: Sendable {
                 args += ["-Xcc", "-I", "-Xcc", headerDir.path]
             }
         }
+        var seenSwiftModuleDirs: Set<String> = []
+        var seenModuleMaps: Set<String> = []
+        for fw in request.frameworks {
+            guard let swiftExport = fw.swiftExport else { continue }
+            for modDir in swiftExport.moduleSearchPaths where seenSwiftModuleDirs.insert(modDir.path).inserted {
+                args += ["-I", modDir.path]
+            }
+            for hdrDir in swiftExport.headerSearchPaths where seenHeaderDirs.insert(hdrDir.path).inserted {
+                args += ["-Xcc", "-I", "-Xcc", hdrDir.path]
+            }
+            for mapFile in swiftExport.moduleMapPaths where seenModuleMaps.insert(mapFile.path).inserted {
+                args += ["-Xcc", "-fmodule-map-file=\(mapFile.path)"]
+            }
+        }
         return args
     }
 
     private static func frameworkAndLinkerFlags(for request: Request, sdkRoot: String) -> [String] {
         var args: [String] = []
         var frameworkSearchDirs: Set<String> = []
+        var seenArchives: Set<String> = []
         for fw in request.frameworks {
+            if let swiftExport = fw.swiftExport {
+                for archive in swiftExport.staticLibraries where seenArchives.insert(archive.path).inserted {
+                    args += ["-Xlinker", archive.path]
+                }
+                continue
+            }
             let parent = fw.frameworkURL.deletingLastPathComponent().path
             if frameworkSearchDirs.insert(parent).inserted {
                 args += ["-F", parent, "-Xcc", "-F", "-Xcc", parent]
@@ -216,7 +237,7 @@ public struct OriginalHostCompiler: Sendable {
     ) -> [String] {
         var compileArgs = baseCompilerFlags(for: request, sdkRoot: sdkRoot)
         var frameworkDirs: Set<String> = []
-        for framework in request.frameworks {
+        for framework in request.frameworks where framework.swiftExport == nil {
             let parent = framework.frameworkURL.deletingLastPathComponent().path
             if frameworkDirs.insert(parent).inserted {
                 compileArgs += ["-F", parent, "-Xcc", "-F", "-Xcc", parent]
@@ -269,7 +290,14 @@ public struct OriginalHostCompiler: Sendable {
             }
         }
         var frameworkSearchDirs: Set<String> = []
+        var seenArchives: Set<String> = []
         for fw in request.frameworks {
+            if let swiftExport = fw.swiftExport {
+                for archive in swiftExport.staticLibraries where seenArchives.insert(archive.path).inserted {
+                    args.append(archive.path)
+                }
+                continue
+            }
             let parent = fw.frameworkURL.deletingLastPathComponent().path
             if frameworkSearchDirs.insert(parent).inserted {
                 args += ["-F", parent]
@@ -384,6 +412,15 @@ public struct OriginalHostCompiler: Sendable {
         }
         var frameworkSearchDirs: Set<String> = []
         for fw in request.frameworks {
+            if let swiftExport = fw.swiftExport {
+                for hdrDir in swiftExport.headerSearchPaths where seenHeaderDirs.insert(hdrDir.path).inserted {
+                    args += ["-I", hdrDir.path]
+                }
+                for mapFile in swiftExport.moduleMapPaths {
+                    args.append("-fmodule-map-file=\(mapFile.path)")
+                }
+                continue
+            }
             let parent = fw.frameworkURL.deletingLastPathComponent().path
             if frameworkSearchDirs.insert(parent).inserted {
                 args += ["-F", parent]

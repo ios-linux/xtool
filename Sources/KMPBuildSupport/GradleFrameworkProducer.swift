@@ -17,6 +17,15 @@ public struct GradleFrameworkProducer: Sendable {
         configuration: BuildConfiguration,
         workingDirectory: URL
     ) async throws -> StagedFramework {
+        if config.artifactKind == .swiftExport {
+            return try await produceSwiftExport(
+                config: config,
+                bundleID: bundleID,
+                destination: destination,
+                configuration: configuration,
+                workingDirectory: workingDirectory
+            )
+        }
         switch config.producer {
         case .prebuilt:
             return try validatePrebuilt(
@@ -231,11 +240,21 @@ public struct GradleFrameworkProducer: Sendable {
         }
 
         let module = config.module ?? ""
-        let linkTask = config.gradleTask.map(expand) ?? Self.defaultLinkTask(
-            module: module,
-            destination: destination,
-            configuration: configuration
-        )
+        let defaultTask: String
+        if config.artifactKind == .swiftExport {
+            defaultTask = SwiftExportPackager.defaultStaticLibraryTask(
+                module: module,
+                destination: destination,
+                configuration: configuration
+            )
+        } else {
+            defaultTask = Self.defaultLinkTask(
+                module: module,
+                destination: destination,
+                configuration: configuration
+            )
+        }
+        let linkTask = config.gradleTask.map(expand) ?? defaultTask
         var linkArgs: [String] = ["--no-daemon", "--console=plain", linkTask]
         if let resTask = config.composeResourcesTask, !resTask.isEmpty {
             linkArgs.append(expand(resTask))
@@ -533,5 +552,84 @@ public struct GradleFrameworkProducer: Sendable {
             return URL(fileURLWithPath: raw).standardizedFileURL
         }
         return URL(fileURLWithPath: raw, relativeTo: base).standardizedFileURL
+    }
+}
+
+extension GradleFrameworkProducer {
+    private func produceSwiftExport(
+        config: PackSchema.FrameworkConfig,
+        bundleID: String,
+        destination: AppleBuildDestination,
+        configuration: BuildConfiguration,
+        workingDirectory: URL
+    ) async throws -> StagedFramework {
+        let projectRoot = resolvePath(config.root ?? ".", relativeTo: workingDirectory)
+        if config.producer == .gradle {
+            let wrapperName = config.wrapper ?? "gradlew"
+            let wrapperURL = resolvePath(wrapperName, relativeTo: projectRoot)
+            guard FileManager.default.isExecutableFile(atPath: wrapperURL.path) else {
+                throw StringError("Gradle wrapper is missing or not executable at '\(wrapperURL.path)'.")
+            }
+            let invocations = Self.buildInvocationArguments(
+                config: config,
+                destination: destination,
+                configuration: configuration,
+                projectRoot: projectRoot
+            )
+            let retryTransient = config.retryTransientRepoFailures == true
+            for args in invocations {
+                try await Self.runGradleInvocation(
+                    wrapperURL: wrapperURL,
+                    arguments: args,
+                    projectRoot: projectRoot,
+                    retryTransient: retryTransient
+                )
+            }
+        }
+
+        let module = config.module ?? ""
+        let expand: (String) -> String = { Self.expandTemplate($0, destination: destination, configuration: configuration) }
+        let staticLibURL: URL
+        if let explicit = config.staticLibraryPath, !explicit.isEmpty {
+            staticLibURL = resolvePath(expand(explicit), relativeTo: projectRoot)
+        } else {
+            staticLibURL = SwiftExportPackager.defaultStaticLibraryURL(
+                projectRoot: projectRoot,
+                module: module,
+                destination: destination,
+                configuration: configuration
+            )
+        }
+        let modulesDir: URL
+        if let explicit = config.swiftModulesDir, !explicit.isEmpty {
+            modulesDir = resolvePath(expand(explicit), relativeTo: projectRoot)
+        } else {
+            modulesDir = SwiftExportPackager.defaultSwiftModulesDirectory(
+                projectRoot: projectRoot,
+                module: module,
+                destination: destination,
+                configuration: configuration
+            )
+        }
+        let extraHeadersDir = config.cHeadersDir.flatMap { $0.isEmpty ? nil : resolvePath(expand($0), relativeTo: projectRoot) }
+        let stagingDir = workingDirectory.appendingPathComponent(".build/xtool-swift-export", isDirectory: true)
+        let artifacts = try await SwiftExportPackager().package(
+            staticLibraryURL: staticLibURL,
+            swiftModulesDir: modulesDir,
+            extraHeadersDir: extraHeadersDir,
+            destination: destination,
+            configuration: configuration,
+            stagingDir: stagingDir
+        )
+        let expandedResPath = config.composeResourcesPath.map(expand)
+        let resourcesURL = try validateComposeResources(expandedResPath, relativeTo: projectRoot)
+        return StagedFramework(
+            name: config.name,
+            frameworkURL: staticLibURL,
+            bundleID: bundleID,
+            linkage: .static,
+            composeResourcesURL: resourcesURL,
+            swiftExport: artifacts
+        )
     }
 }

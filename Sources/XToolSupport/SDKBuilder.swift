@@ -77,7 +77,7 @@ struct SDKBuilder {
     let mode: Mode
 
     // bump this when the sdk builder logic changes
-    static let sdkEpoch = 5
+    static let sdkEpoch = 6
 
     // tag from https://github.com/xtool-org/darwin-tools-linux-llvm
     static let darwinToolsVersion = "1.1.0"
@@ -539,6 +539,17 @@ struct SDKBuilder {
 
         try FileManager.default.createDirectory(at: dev, withIntermediateDirectories: false)
 
+        // Preserve Xcode root metadata (Contents/version.plist & Contents/Info.plist) so
+        // swift-build and downstream tools can identify the staged Xcode release (#27).
+        for plistName in ["version.plist", "Info.plist"] {
+            let srcPlist = appDir.appendingPathComponent("Contents/\(plistName)")
+            let dstPlist = output.appendingPathComponent(plistName)
+            if FileManager.default.fileExists(atPath: srcPlist.path) {
+                try? FileManager.default.removeItem(at: dstPlist)
+                try FileManager.default.copyItem(at: srcPlist, to: dstPlist)
+            }
+        }
+
         var toDoDirs: [String] = ["Contents/Developer"]
         var count = 0
         while let next = toDoDirs.popLast() {
@@ -597,12 +608,23 @@ struct SDKBuilder {
         case iPhoneOS
         case iPhoneSimulator
         case macOS = "MacOSX"
+        case watchOS = "WatchOS"
+        case watchSimulator = "WatchSimulator"
 
         var triples: [String] {
             switch self {
             case .iPhoneOS: ["arm64-apple-ios"]
             case .iPhoneSimulator: ["arm64-apple-ios-simulator", "x86_64-apple-ios-simulator"]
             case .macOS: ["arm64-apple-macosx", "x86_64-apple-macosx"]
+            case .watchOS: ["arm64_32-apple-watchos", "arm64-apple-watchos"]
+            case .watchSimulator: ["arm64-apple-watchos-simulator", "x86_64-apple-watchos-simulator"]
+            }
+        }
+
+        var isOptionalPlatform: Bool {
+            switch self {
+            case .watchOS, .watchSimulator: true
+            case .iPhoneOS, .iPhoneSimulator, .macOS: false
             }
         }
 
@@ -686,7 +708,8 @@ struct SDKBuilder {
 
         var roots: [Platform: URL] = [:]
         for platform in Platform.allCases {
-            roots[platform] = try findSDK(for: platform, in: dev, required: platform != .macOS || !allowsIOSOnly)
+            let required = !platform.isOptionalPlatform && (platform != .macOS || !allowsIOSOnly)
+            roots[platform] = try findSDK(for: platform, in: dev, required: required)
         }
 
         let isIOSOnly = roots[.macOS] == nil
@@ -707,7 +730,12 @@ struct SDKBuilder {
                 try validateStagedSDK(root, for: platform)
             }
             let alias = platformDir.appending(path: "Developer/SDKs/\(platform.rawValue).sdk")
-            try finalizePlatform(at: platformDir, sdkRoot: isIOSOnly ? root : alias, allowMissingManifest: isIOSOnly)
+            let resolvedRoot = (isIOSOnly || !alias.dirExists) ? root : alias
+            try finalizePlatform(
+                at: platformDir,
+                sdkRoot: resolvedRoot,
+                allowMissingManifest: isIOSOnly || platform.isOptionalPlatform
+            )
 
             let platformPath = "Developer/Platforms/\(platform.rawValue).platform/Developer"
             var searchPaths = ["\(platformPath)/usr/lib"]
@@ -762,26 +790,26 @@ struct SDKBuilder {
 
         let lib = "../../../../../Library"
         let fwk = sdkRoot.appending(path: "System/Library/Frameworks").path
+        let devLib = platformDir.appending(path: "Developer/Library")
+        let isWatch = platformDir.lastPathComponent.hasPrefix("Watch")
 
-        try FileManager.default.createSymbolicLink(
-            atPath: "\(fwk)/Testing.framework",
-            withDestinationPath: "\(lib)/Frameworks/Testing.framework"
-        )
-
-        try FileManager.default.createSymbolicLink(
-            atPath: "\(fwk)/XCTest.framework",
-            withDestinationPath: "\(lib)/Frameworks/XCTest.framework"
-        )
-
-        try FileManager.default.createSymbolicLink(
-            atPath: "\(fwk)/XCUIAutomation.framework",
-            withDestinationPath: "\(lib)/Frameworks/XCUIAutomation.framework"
-        )
-
-        try FileManager.default.createSymbolicLink(
-            atPath: "\(fwk)/XCTestCore.framework",
-            withDestinationPath: "\(lib)/PrivateFrameworks/XCTestCore.framework"
-        )
+        let testingSymlinks: [(String, String)] = [
+            ("Testing.framework", "Frameworks/Testing.framework"),
+            ("XCTest.framework", "Frameworks/XCTest.framework"),
+            ("XCUIAutomation.framework", "Frameworks/XCUIAutomation.framework"),
+            ("XCTestCore.framework", "PrivateFrameworks/XCTestCore.framework"),
+        ]
+        for (name, relTarget) in testingSymlinks {
+            let linkPath = "\(fwk)/\(name)"
+            let absTarget = devLib.appending(path: relTarget).path
+            if isWatch && !FileManager.default.fileExists(atPath: absTarget) { continue }
+            guard !FileManager.default.fileExists(atPath: linkPath) &&
+                (try? FileManager.default.attributesOfItem(atPath: linkPath)) == nil else { continue }
+            try FileManager.default.createSymbolicLink(
+                atPath: linkPath,
+                withDestinationPath: "\(lib)/\(relTarget)"
+            )
+        }
 
         // Symlink additional Developer/Library/Frameworks (such as Swift Testing cross-import
         // overlays like _Testing_Foundation.framework in Xcode 27+) into System/Library/Frameworks.
@@ -881,6 +909,22 @@ struct SDKBuilder {
             ("xcstringstool", x86SimToolShim(
                 envVar: "XTOOL_XCSTRINGSTOOL",
                 subcommand: "xcstringstool",
+                bakedX86Sim: bakedX86Sim,
+                bakedHome: bakedHome,
+                bakedData: bakedData,
+                bakedCache: bakedCache
+            )),
+            ("metal", x86SimToolShim(
+                envVar: "XTOOL_METAL",
+                subcommand: "metal",
+                bakedX86Sim: bakedX86Sim,
+                bakedHome: bakedHome,
+                bakedData: bakedData,
+                bakedCache: bakedCache
+            )),
+            ("metallib", x86SimToolShim(
+                envVar: "XTOOL_METALLIB",
+                subcommand: "metallib",
                 bakedX86Sim: bakedX86Sim,
                 bakedHome: bakedHome,
                 bakedData: bakedData,
@@ -1267,7 +1311,7 @@ struct SDKEntry {
             E("swift_static"),
             E("clang"),
         ]),
-        E("Platforms", ["iPhoneOS", "MacOSX", "iPhoneSimulator"].map {
+        E("Platforms", ["iPhoneOS", "MacOSX", "iPhoneSimulator", "WatchOS", "WatchSimulator"].map {
             E("\($0).platform", [
                 E("Info.plist"),
                 E("Library", [
@@ -1278,6 +1322,9 @@ struct SDKEntry {
                     E("Library", [
                         E("Frameworks"),
                         E("PrivateFrameworks"),
+                        E("Xcode", [
+                            E("Agents"),
+                        ]),
                     ]),
                     E("usr/lib"),
                 ])

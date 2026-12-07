@@ -163,6 +163,11 @@ struct DevBuildCommand: AsyncParsableCommand {
         help: "Output a .ipa file instead of a .app"
     ) var ipa = false
 
+    @Flag(
+        name: .long,
+        help: "Output a .dmg disk image instead of a .app (macOS bundles)"
+    ) var dmg = false
+
     @Option(
         help: ArgumentHelp(
             "Custom target triple to build for",
@@ -201,8 +206,11 @@ struct DevBuildCommand: AsyncParsableCommand {
     ) var signingEntitlements: String?
 
     func run() async throws {
-        if frameworkOnly && ipa {
-            throw Console.Error("`--framework-only` cannot be combined with `--ipa`.")
+        if frameworkOnly && (ipa || dmg) {
+            throw Console.Error("`--framework-only` cannot be combined with `--ipa` or `--dmg`.")
+        }
+        if ipa && dmg {
+            throw Console.Error("`--ipa` cannot be combined with `--dmg`.")
         }
 
         let offlineSigning = try OfflineSigningOptions.resolve(
@@ -243,7 +251,15 @@ struct DevBuildCommand: AsyncParsableCommand {
             try await offlineSigning.sign(app: url, workingDir: workingDir)
         }
 
-        let finalURL = ipa ? try await packageIPA(from: url) : url
+        let finalURL: URL
+        if ipa {
+            finalURL = try await packageIPA(from: url)
+        } else if dmg {
+            let dmgURL = url.deletingPathExtension().appendingPathExtension("dmg")
+            finalURL = try await DMGPackager().package(sourceBundleURL: url, outputDMGURL: dmgURL)
+        } else {
+            finalURL = url
+        }
         d.out.print("Wrote to \(finalURL.path)")
     }
 
