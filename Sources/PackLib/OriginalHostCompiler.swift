@@ -18,6 +18,8 @@ public struct OriginalHostCompiler: Sendable {
         public let swiftDefines: [String]
         public let linkedFrameworks: [String]
         public let linkedLibraries: [String]
+        public let headerSearchPaths: [URL]
+        public let extraObjCFlags: [String]
         public let extraSwiftFlags: [String]
         public let extraLinkerFlags: [String]
         package var symbolObjectsDirectory: URL?
@@ -36,6 +38,8 @@ public struct OriginalHostCompiler: Sendable {
             swiftDefines: [String] = [],
             linkedFrameworks: [String] = [],
             linkedLibraries: [String] = [],
+            headerSearchPaths: [URL] = [],
+            extraObjCFlags: [String] = [],
             extraSwiftFlags: [String] = [],
             extraLinkerFlags: [String] = [],
             outputExecutableURL: URL
@@ -52,6 +56,8 @@ public struct OriginalHostCompiler: Sendable {
             self.swiftDefines = swiftDefines
             self.linkedFrameworks = linkedFrameworks
             self.linkedLibraries = linkedLibraries
+            self.headerSearchPaths = headerSearchPaths
+            self.extraObjCFlags = extraObjCFlags
             self.extraSwiftFlags = extraSwiftFlags
             self.extraLinkerFlags = extraLinkerFlags
             self.outputExecutableURL = outputExecutableURL
@@ -99,6 +105,12 @@ public struct OriginalHostCompiler: Sendable {
         if subFrameworks.dirExists {
             args += ["-Xcc", "-iframework", "-Xcc", subFrameworks.path]
         }
+        var seenHeaderDirs: Set<String> = []
+        for headerDir in request.headerSearchPaths {
+            if seenHeaderDirs.insert(headerDir.path).inserted {
+                args += ["-Xcc", "-I", "-Xcc", headerDir.path]
+            }
+        }
         return args
     }
 
@@ -108,7 +120,7 @@ public struct OriginalHostCompiler: Sendable {
         for fw in request.frameworks {
             let parent = fw.frameworkURL.deletingLastPathComponent().path
             if frameworkSearchDirs.insert(parent).inserted {
-                args += ["-F", parent]
+                args += ["-F", parent, "-Xcc", "-F", "-Xcc", parent]
             }
             args += ["-framework", fw.name]
         }
@@ -234,8 +246,12 @@ public struct OriginalHostCompiler: Sendable {
         let swiftc = try await BuildSettings.swiftcURL()
         let swiftObject = directory.appendingPathComponent("host-swift.o")
         var compileArgs = Self.baseCompilerFlags(for: request, sdkRoot: sdkRoot)
+        var debugFrameworkDirs: Set<String> = []
         for framework in request.frameworks {
-            compileArgs += ["-F", framework.frameworkURL.deletingLastPathComponent().path]
+            let parent = framework.frameworkURL.deletingLastPathComponent().path
+            if debugFrameworkDirs.insert(parent).inserted {
+                compileArgs += ["-F", parent, "-Xcc", "-F", "-Xcc", parent]
+            }
         }
         compileArgs += request.extraSwiftFlags + ["-g", "-whole-module-optimization", "-emit-object"]
         compileArgs += request.swiftSources.map(\.path) + ["-o", swiftObject.path]
@@ -270,12 +286,12 @@ public struct OriginalHostCompiler: Sendable {
         return request.outputExecutableURL
     }
 
-    private func compileObjCSource(
-        _ source: URL,
+    public static func buildObjCCompileArguments(
+        for source: URL,
         to objectURL: URL,
         request: Request,
         sdkRoot: String
-    ) async throws {
+    ) -> [String] {
         var args: [String] = [
             "-target", request.destination.clangTriple,
             "-isysroot", sdkRoot,
@@ -287,11 +303,32 @@ public struct OriginalHostCompiler: Sendable {
         if subFrameworks.dirExists {
             args += ["-iframework", subFrameworks.path]
         }
-        for fw in request.frameworks {
-            args += ["-F", fw.frameworkURL.deletingLastPathComponent().path]
+        var seenHeaderDirs: Set<String> = []
+        for headerDir in request.headerSearchPaths {
+            if seenHeaderDirs.insert(headerDir.path).inserted {
+                args += ["-I", headerDir.path]
+            }
         }
+        var frameworkSearchDirs: Set<String> = []
+        for fw in request.frameworks {
+            let parent = fw.frameworkURL.deletingLastPathComponent().path
+            if frameworkSearchDirs.insert(parent).inserted {
+                args += ["-F", parent]
+            }
+        }
+        args += request.extraObjCFlags
         if request.symbolObjectsDirectory != nil { args.append("-g") }
         args += ["-c", source.path, "-o", objectURL.path]
+        return args
+    }
+
+    private func compileObjCSource(
+        _ source: URL,
+        to objectURL: URL,
+        request: Request,
+        sdkRoot: String
+    ) async throws {
+        let args = Self.buildObjCCompileArguments(for: source, to: objectURL, request: request, sdkRoot: sdkRoot)
 
         try await Subprocess.run(
             .name("clang"),

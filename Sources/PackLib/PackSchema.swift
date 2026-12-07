@@ -129,6 +129,8 @@ public struct PackSchemaBase: Codable, Sendable {
         public var releaseSwiftDefines: [String]?
         public var linkedFrameworks: [String]?
         public var linkedLibraries: [String]?
+        public var headerSearchPaths: [String]?
+        public var extraObjCFlags: [String]?
         public var extraSwiftFlags: [String]?
         public var extraLinkerFlags: [String]?
 
@@ -163,6 +165,8 @@ public struct PackSchemaBase: Codable, Sendable {
             releaseSwiftDefines: [String]? = nil,
             linkedFrameworks: [String]? = nil,
             linkedLibraries: [String]? = nil,
+            headerSearchPaths: [String]? = nil,
+            extraObjCFlags: [String]? = nil,
             extraSwiftFlags: [String]? = nil,
             extraLinkerFlags: [String]? = nil
         ) {
@@ -196,6 +200,8 @@ public struct PackSchemaBase: Codable, Sendable {
             self.releaseSwiftDefines = releaseSwiftDefines
             self.linkedFrameworks = linkedFrameworks
             self.linkedLibraries = linkedLibraries
+            self.headerSearchPaths = headerSearchPaths
+            self.extraObjCFlags = extraObjCFlags
             self.extraSwiftFlags = extraSwiftFlags
             self.extraLinkerFlags = extraLinkerFlags
         }

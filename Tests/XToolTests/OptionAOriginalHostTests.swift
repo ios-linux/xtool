@@ -892,3 +892,81 @@ import Yams
     let recorded = try String(contentsOf: stateFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
     #expect(recorded == "2")
 }
+
+@Test func originalHostForwardsPrebuiltFrameworkSearchPathsToBridgingPCHAndObjCHeaders() throws {
+    let v2YAML = """
+    version: 2
+    product: MixedHostApp
+    bundleID: org.ioslinuxqualification.mixedhost
+    host:
+      moduleName: MixedHostApp
+      deploymentTarget: "16.0"
+      sources:
+        - App/Main.swift
+        - App/Crypto/Bridge.m
+      bridgingHeader: App/MixedHostApp-Bridging-Header.h
+      headerSearchPaths:
+        - App
+        - App/Crypto
+      extraObjCFlags:
+        - "-DQUAL_OBJC=1"
+    """
+    let base = try YAMLDecoder().decode(PackSchemaBase.self, from: Data(v2YAML.utf8))
+    let schema = try PackSchema(validating: base)
+    #expect(schema.host?.headerSearchPaths == ["App", "App/Crypto"])
+    #expect(schema.host?.extraObjCFlags == ["-DQUAL_OBJC=1"])
+
+    let dest = try AppleBuildDestination.resolve(triple: "arm64-apple-ios-simulator", minimumOS: "16.0")
+    let fwURL = URL(fileURLWithPath: "/opt/staged/OpenSSL.framework")
+    let staged = StagedFramework(
+        name: "OpenSSL",
+        frameworkURL: fwURL,
+        bundleID: "org.ioslinuxqualification.mixedhost.openssl",
+        linkage: .static
+    )
+    let hdr1 = URL(fileURLWithPath: "/work/App")
+    let hdr2 = URL(fileURLWithPath: "/work/App/Crypto")
+    let req = OriginalHostCompiler.Request(
+        moduleName: "MixedHostApp",
+        executableName: "MixedHostApp",
+        destination: dest,
+        configuration: .debug,
+        swiftSources: [URL(fileURLWithPath: "/work/App/Main.swift")],
+        objcSources: [URL(fileURLWithPath: "/work/App/Crypto/Bridge.m")],
+        bridgingHeader: URL(fileURLWithPath: "/work/App/MixedHostApp-Bridging-Header.h"),
+        frameworks: [staged],
+        headerSearchPaths: [hdr1, hdr2, hdr1],
+        extraObjCFlags: ["-DQUAL_OBJC=1"],
+        outputExecutableURL: URL(fileURLWithPath: "/work/out/MixedHostApp")
+    )
+
+    let swiftArgs = OriginalHostCompiler.buildSwiftcArguments(
+        for: req,
+        sdkRoot: "/sdk/iPhoneSimulator.sdk",
+        objcObjects: [URL(fileURLWithPath: "/work/out/host-0.o")]
+    )
+    // Staged framework parent must be passed both as -F and as -Xcc -F for bridging PCH imports.
+    #expect(swiftArgs.contains("-F"))
+    let xccF = zip(swiftArgs, zip(swiftArgs.dropFirst(), zip(swiftArgs.dropFirst(2), swiftArgs.dropFirst(3))))
+        .contains { $0 == "-Xcc" && $1.0 == "-F" && $1.1.0 == "-Xcc" && $1.1.1 == "/opt/staged" }
+    #expect(xccF)
+    // Deduplicated headerSearchPaths must reach Clang importer via -Xcc -I.
+    let xccI1 = zip(swiftArgs, zip(swiftArgs.dropFirst(), zip(swiftArgs.dropFirst(2), swiftArgs.dropFirst(3))))
+        .filter { $0 == "-Xcc" && $1.0 == "-I" && $1.1.0 == "-Xcc" && $1.1.1 == "/work/App" }
+        .count
+    #expect(xccI1 == 1)
+
+    let objcArgs = OriginalHostCompiler.buildObjCCompileArguments(
+        for: URL(fileURLWithPath: "/work/App/Crypto/Bridge.m"),
+        to: URL(fileURLWithPath: "/work/out/host-0.o"),
+        request: req,
+        sdkRoot: "/sdk/iPhoneSimulator.sdk"
+    )
+    let hasI1 = zip(objcArgs, objcArgs.dropFirst()).contains { $0 == "-I" && $1 == "/work/App" }
+    let hasI2 = zip(objcArgs, objcArgs.dropFirst()).contains { $0 == "-I" && $1 == "/work/App/Crypto" }
+    let hasF = zip(objcArgs, objcArgs.dropFirst()).contains { $0 == "-F" && $1 == "/opt/staged" }
+    #expect(hasI1)
+    #expect(hasI2)
+    #expect(hasF)
+    #expect(objcArgs.contains("-DQUAL_OBJC=1"))
+}

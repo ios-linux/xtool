@@ -76,6 +76,7 @@ struct OriginalHostBuildOperation: Sendable {
         d.out.print("Compiling original host '\(moduleName)' for \(destination.clangTriple)...")
         let compiler = OriginalHostCompiler()
         let bridgingHeader = host.bridgingHeader.map { resolveURL($0, relativeTo: workingDir) }
+        let headerSearchPaths = (host.headerSearchPaths ?? []).map { resolveURL($0, relativeTo: workingDir) }
         let emitSymbols = Self.shouldEmitDSYM(emitDSYM: host.emitDSYM, configuration: configuration)
         let symbolTool = emitSymbols ? ReleaseSymbols.tool(for: destination) : nil
         if emitSymbols && symbolTool == nil {
@@ -94,6 +95,8 @@ struct OriginalHostBuildOperation: Sendable {
             swiftDefines: host.effectiveSwiftDefines(for: configuration),
             linkedFrameworks: host.linkedFrameworks ?? [],
             linkedLibraries: host.linkedLibraries ?? [],
+            headerSearchPaths: headerSearchPaths,
+            extraObjCFlags: host.extraObjCFlags ?? [],
             extraSwiftFlags: host.extraSwiftFlags ?? [],
             extraLinkerFlags: host.extraLinkerFlags ?? [],
             outputExecutableURL: compiledExecutable
