@@ -227,4 +227,95 @@ struct RemediationWaveTests {
     @Test func sdkBuilderPinsForkedOpenAppleMacrosVersion() {
         #expect(SDKBuilder.oamVersion == "1.5.0-x86sim.1")
     }
+
+    @Test func signCommandVerifiesAdHocMachOAndDMGSignatures() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "xtool-sign-verify-70-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func be32(_ val: UInt32) -> Data {
+            Data([
+                UInt8((val >> 24) & 0xFF),
+                UInt8((val >> 16) & 0xFF),
+                UInt8((val >> 8) & 0xFF),
+                UInt8(val & 0xFF),
+            ])
+        }
+        func le32(_ val: UInt32) -> Data {
+            Data([
+                UInt8(val & 0xFF),
+                UInt8((val >> 8) & 0xFF),
+                UInt8((val >> 16) & 0xFF),
+                UInt8((val >> 24) & 0xFF),
+            ])
+        }
+
+        // Build minimal CS_ADHOC SuperBlob (0xfade0cc0) containing a 44-byte CodeDirectory (0xfade0c02).
+        var codeDir = Data()
+        codeDir.append(be32(0xFADE_0C02))
+        codeDir.append(be32(44))
+        codeDir.append(be32(0x0002_0400)) // version
+        codeDir.append(be32(0x0000_0002)) // CS_ADHOC
+        codeDir.append(Data(repeating: 0, count: 28))
+
+        let sbLen = UInt32(12 + 8 + codeDir.count)
+        var superBlob = Data()
+        superBlob.append(be32(0xFADE_0CC0))
+        superBlob.append(be32(sbLen))
+        superBlob.append(be32(1))
+        superBlob.append(be32(0)) // CSSLOT_CODEDIRECTORY
+        superBlob.append(be32(20)) // offset
+        superBlob.append(codeDir)
+
+        // 1. Ad-hoc Mach-O 64-bit binary with LC_CODE_SIGNATURE passes; unsigned rejects.
+        var macho = Data()
+        macho.append(le32(0xFEED_FACF)) // MH_MAGIC_64
+        macho.append(le32(0x0100_000C)) // CPU_TYPE_ARM64
+        macho.append(le32(0))
+        macho.append(le32(2)) // MH_EXECUTE
+        macho.append(le32(1)) // ncmds = 1
+        macho.append(le32(16)) // sizeofcmds = 16
+        macho.append(le32(0)) // flags
+        macho.append(le32(0)) // reserved
+        macho.append(le32(0x1D)) // LC_CODE_SIGNATURE
+        macho.append(le32(16)) // cmdsize
+        macho.append(le32(48)) // dataoff
+        macho.append(le32(UInt32(superBlob.count))) // datasize
+        macho.append(superBlob)
+
+        let signedMachO = root.appending(path: "SignedBin")
+        try macho.write(to: signedMachO)
+        try SignCommand.verifyMachOAdHocSignature(at: signedMachO)
+
+        let unsignedMachO = root.appending(path: "UnsignedBin")
+        var noSig = Data(macho.prefix(32))
+        noSig.replaceSubrange(16..<20, with: le32(0))
+        try noSig.write(to: unsignedMachO)
+        #expect(throws: Error.self) {
+            try SignCommand.verifyMachOAdHocSignature(at: unsignedMachO)
+        }
+
+        // 2. UDIF DMG with appended SuperBlob between XML and koly trailer passes; unsigned rejects.
+        let rawURL = root.appending(path: "raw.img")
+        let dmgURL = root.appending(path: "Unsigned.dmg")
+        try Data(repeating: 0xCD, count: 1024).write(to: rawURL)
+        try DMGPackager.wrapRawImageAsUDIF(rawImageURL: rawURL, outputDMGURL: dmgURL)
+        #expect(throws: Error.self) {
+            try SignCommand.verifyDMGSignature(at: dmgURL, requireCMS: false)
+        }
+
+        let unsignedBytes = try Data(contentsOf: dmgURL)
+        let bodyBeforeKoly = unsignedBytes.dropLast(512)
+        let koly = unsignedBytes.suffix(512)
+        var signedDMGBytes = Data(bodyBeforeKoly)
+        signedDMGBytes.append(superBlob)
+        signedDMGBytes.append(koly)
+        let signedDMG = root.appending(path: "Signed.dmg")
+        try signedDMGBytes.write(to: signedDMG)
+        try SignCommand.verifyDMGSignature(at: signedDMG, requireCMS: false)
+        #expect(throws: Error.self) {
+            try SignCommand.verifyDMGSignature(at: signedDMG, requireCMS: true)
+        }
+    }
 }
