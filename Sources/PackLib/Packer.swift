@@ -97,8 +97,10 @@ public struct Packer: Sendable {
         case .swiftPM:
             binPath = "\(buildSettings.triple)/\(buildSettings.configuration.rawValue)"
         case .swiftBuild:
-            let platformName = buildSettings.triple.contains("simulator") ? "iphonesimulator" : "iphoneos"
-            binPath = "out/Products/\(buildSettings.configuration.swiftBuildValue)-\(platformName)"
+            binPath = Packer.swiftBuildProductsPath(
+                configuration: buildSettings.configuration.swiftBuildValue,
+                triple: buildSettings.triple
+            )
         }
         let binDir = URL(
             fileURLWithPath: ".build/\(binPath)",
@@ -198,9 +200,12 @@ public struct Packer: Sendable {
             var info = product.infoPlist
 
             if product.type == .application {
-                info["UIRequiredDeviceCapabilities"] = ["arm64"]
-                info["LSRequiresIPhoneOS"] = true
-                info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: buildSettings.triple)
+                let supportedPlatforms = Packer.cfBundleSupportedPlatforms(for: buildSettings.triple)
+                if supportedPlatforms != ["MacOSX"] {
+                    info["UIRequiredDeviceCapabilities"] = ["arm64"]
+                    info["LSRequiresIPhoneOS"] = true
+                }
+                info["CFBundleSupportedPlatforms"] = supportedPlatforms
             }
 
             if let iconPath = product.iconPath {
@@ -235,6 +240,33 @@ public struct Packer: Sendable {
             return ["MacOSX"]
         default:
             return ["iPhoneOS"]
+        }
+    }
+
+    static func swiftBuildProductsPath(configuration: String, triple: String) -> String {
+        let components = triple.split(separator: "-").map(String.init)
+        let isSim = components.contains("simulator")
+        guard let appleIndex = components.firstIndex(of: "apple"),
+              components.indices.contains(appleIndex + 1) else {
+            let platformName = isSim ? "iphonesimulator" : "iphoneos"
+            return "out/Products/\(configuration)-\(platformName)"
+        }
+
+        let os = components[appleIndex + 1].prefix { !$0.isNumber }
+        switch os {
+        case "macos", "macosx":
+            return "out/Products/\(configuration)"
+        case "ios":
+            return "out/Products/\(configuration)-\(isSim ? "iphonesimulator" : "iphoneos")"
+        case "tvos":
+            return "out/Products/\(configuration)-\(isSim ? "appletvsimulator" : "appletvos")"
+        case "watchos":
+            return "out/Products/\(configuration)-\(isSim ? "watchsimulator" : "watchos")"
+        case "xros":
+            return "out/Products/\(configuration)-\(isSim ? "xrsimulator" : "xros")"
+        default:
+            let platformName = isSim ? "iphonesimulator" : "iphoneos"
+            return "out/Products/\(configuration)-\(platformName)"
         }
     }
 }
