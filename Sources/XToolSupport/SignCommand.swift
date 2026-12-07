@@ -62,22 +62,74 @@ struct SignCommand: AsyncParsableCommand {
     func run() async throws {
         let workingDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         let targetURL = Self.resolvePath(target, relativeTo: workingDir)
+        try await Self.runSigning(
+            targetURL: targetURL,
+            workingDir: workingDir,
+            adhoc: adhoc,
+            signingCert: signingCert,
+            signingKey: signingKey,
+            p12: p12,
+            p12Password: p12Password,
+            p12PasswordEnv: p12PasswordEnv,
+            entitlements: entitlements,
+            provisioningProfile: provisioningProfile,
+            hardenedRuntime: hardenedRuntime,
+            timestamp: timestamp,
+            timestampURL: timestampURL,
+            shallow: shallow,
+            verify: verify
+        )
+    }
+
+    package static func runSigning(
+        targetURL: URL,
+        workingDir: URL,
+        adhoc: Bool = false,
+        signingCert: String? = nil,
+        signingKey: String? = nil,
+        p12: String? = nil,
+        p12Password: String? = nil,
+        p12PasswordEnv: String? = nil,
+        entitlements: String? = nil,
+        provisioningProfile: String? = nil,
+        hardenedRuntime: Bool = false,
+        timestamp: Bool = false,
+        timestampURL: String? = nil,
+        shallow: Bool = false,
+        verify: Bool = false
+    ) async throws {
         guard FileManager.default.fileExists(atPath: targetURL.path) else {
-            throw Console.Error("Target path does not exist: '\(target)'")
+            throw Console.Error("Target path does not exist: '\(targetURL.path)'")
         }
+
+        var cmd = SignCommand()
+        cmd.target = targetURL.path
+        cmd.adhoc = adhoc
+        cmd.signingCert = signingCert
+        cmd.signingKey = signingKey
+        cmd.p12 = p12
+        cmd.p12Password = p12Password
+        cmd.p12PasswordEnv = p12PasswordEnv
+        cmd.entitlements = entitlements
+        cmd.provisioningProfile = provisioningProfile
+        cmd.hardenedRuntime = hardenedRuntime
+        cmd.timestamp = timestamp
+        cmd.timestampURL = timestampURL
+        cmd.shallow = shallow
+        cmd.verify = verify
 
         let isDMG = targetURL.pathExtension.lowercased() == "dmg"
         let isAdhoc = adhoc || (p12 == nil && signingCert == nil && signingKey == nil)
         let needsExternalCLI = isDMG || p12 != nil || hardenedRuntime || timestamp || timestampURL != nil
 
         if needsExternalCLI {
-            try await signWithExternalRCodesign(targetURL: targetURL, workingDir: workingDir)
+            try await cmd.signWithExternalRCodesign(targetURL: targetURL, workingDir: workingDir)
         } else {
-            try await signWithEmbeddedSigner(targetURL: targetURL, workingDir: workingDir)
+            try await cmd.signWithEmbeddedSigner(targetURL: targetURL, workingDir: workingDir)
         }
 
         if verify {
-            try await verifySignature(targetURL: targetURL, isAdhoc: isAdhoc, isDMG: isDMG)
+            try await cmd.verifySignature(targetURL: targetURL, isAdhoc: isAdhoc, isDMG: isDMG)
         }
         d.out.print("Signed \(targetURL.path)")
     }

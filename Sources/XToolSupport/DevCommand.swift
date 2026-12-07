@@ -234,20 +234,44 @@ struct DevBuildCommand: AsyncParsableCommand {
             signingAuthToken = nil
         }
 
-        let url = try await PackOperation(
-            triple: triple,
-            buildOptions: packOptions,
-            receiptPath: receipt,
-            frameworkOnly: frameworkOnly
-        ).run()
+        let workingDir = URL(
+            fileURLWithPath: FileManager.default.currentDirectoryPath,
+            isDirectory: true
+        )
+        let hasXToolManifest = FileManager.default.fileExists(
+            atPath: workingDir.appendingPathComponent("xtool.yml").path
+        )
+        let hasSwiftPackage = FileManager.default.fileExists(
+            atPath: workingDir.appendingPathComponent("Package.swift").path
+        )
+        let url: URL
+        if !hasXToolManifest,
+           !hasSwiftPackage,
+           let tauriConfigURL = TauriBundler.findConfig(in: workingDir),
+           (dmg || (triple?.contains("darwin") ?? false))
+        {
+            let tauriConfig = try TauriConfig.load(from: tauriConfigURL)
+            let resolvedTriple = triple ?? "aarch64-apple-darwin"
+            let bundleResult = try TauriBundler().bundle(
+                config: tauriConfig,
+                options: .init(
+                    targetTriple: resolvedTriple,
+                    configuration: packOptions.configuration.rawValue
+                )
+            )
+            url = bundleResult.appBundleURL
+        } else {
+            url = try await PackOperation(
+                triple: triple,
+                buildOptions: packOptions,
+                receiptPath: receipt,
+                frameworkOnly: frameworkOnly
+            ).run()
+        }
 
         if let signingAuthToken {
             try await signWithAuthToken(signingAuthToken, appURL: url)
         } else if let offlineSigning {
-            let workingDir = URL(
-                fileURLWithPath: FileManager.default.currentDirectoryPath,
-                isDirectory: true
-            )
             try await offlineSigning.sign(app: url, workingDir: workingDir)
         }
 
