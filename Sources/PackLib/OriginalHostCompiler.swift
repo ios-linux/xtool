@@ -292,6 +292,10 @@ public struct OriginalHostCompiler: Sendable {
         return request.outputExecutableURL
     }
 
+    private static func hasCustomResourceDir(in flags: [String]) -> Bool {
+        flags.contains { $0 == "-resource-dir" || $0.hasPrefix("-resource-dir=") }
+    }
+
     public static func buildObjCCompileArguments(
         for source: URL,
         to objectURL: URL,
@@ -304,6 +308,10 @@ public struct OriginalHostCompiler: Sendable {
             "-fobjc-arc",
             "-fmodules",
         ]
+        if let clangResourceDir = request.destination.clangResourceDirPath,
+           !hasCustomResourceDir(in: request.extraObjCFlags) {
+            args += ["-resource-dir", clangResourceDir]
+        }
         let subFrameworks = URL(fileURLWithPath: sdkRoot)
             .appendingPathComponent("System/Library/SubFrameworks")
         if subFrameworks.dirExists {
@@ -337,10 +345,11 @@ public struct OriginalHostCompiler: Sendable {
         request: Request,
         sdkRoot: String
     ) async throws {
+        let clangPath = try await BuildSettings.clangURL()
         let args = Self.buildObjCCompileArguments(for: source, to: objectURL, request: request, sdkRoot: sdkRoot)
 
         try await Subprocess.run(
-            .name("clang"),
+            .path(clangPath),
             arguments: .init(args),
             environment: HostToolEnvironment.child(),
             output: .currentStandardOutput,
@@ -355,9 +364,10 @@ public struct OriginalHostCompiler: Sendable {
         objcObjects: [URL]
     ) async throws -> URL {
         if request.swiftSources.isEmpty {
+            let clangPath = try await BuildSettings.clangURL()
             let args = Self.buildClangLinkArguments(for: request, sdkRoot: sdkRoot, objcObjects: objcObjects)
             try await Subprocess.run(
-                .name("clang"),
+                .path(clangPath),
                 arguments: .init(args),
                 environment: HostToolEnvironment.child(),
                 output: .currentStandardOutput,

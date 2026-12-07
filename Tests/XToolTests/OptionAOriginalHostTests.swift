@@ -977,4 +977,57 @@ import Yams
     #expect(hasF)
     #expect(hasInclude)
     #expect(objcArgs.contains("-DQUAL_OBJC=1"))
+
+    // Verify Objective-C compile forwards -resource-dir from clangResourceDirPath unless overridden.
+    let tmpRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("xtool-objc-resdir-\(UUID().uuidString)", isDirectory: true)
+    let tmpSDK = tmpRoot.appendingPathComponent("darwin.xtoolsdk", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpRoot) }
+    let clangRes = tmpSDK.appendingPathComponent("Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang")
+    let darwinRT = clangRes.appendingPathComponent("lib/darwin")
+    try FileManager.default.createDirectory(at: darwinRT, withIntermediateDirectories: true)
+    try Data("!<arch>\n".utf8).write(to: darwinRT.appendingPathComponent("libclang_rt.iossim.a"))
+    let sdk = try #require(DarwinSDK(bundle: tmpSDK))
+    let destWithRes = try AppleBuildDestination.resolve(
+        triple: "arm64-apple-ios-simulator",
+        minimumOS: "16.0",
+        darwinSDK: sdk
+    )
+    let reqWithRes = OriginalHostCompiler.Request(
+        moduleName: "MixedHostApp",
+        executableName: "MixedHostApp",
+        destination: destWithRes,
+        configuration: .debug,
+        swiftSources: [],
+        objcSources: [URL(fileURLWithPath: "/work/App/Crypto/Bridge.m")],
+        outputExecutableURL: URL(fileURLWithPath: "/work/out/MixedHostApp")
+    )
+    let objcWithRes = OriginalHostCompiler.buildObjCCompileArguments(
+        for: URL(fileURLWithPath: "/work/App/Crypto/Bridge.m"),
+        to: URL(fileURLWithPath: "/work/out/host-0.o"),
+        request: reqWithRes,
+        sdkRoot: "/sdk/iPhoneSimulator.sdk"
+    )
+    let hasResDir = zip(objcWithRes, objcWithRes.dropFirst())
+        .contains { $0 == "-resource-dir" && $1 == clangRes.standardizedFileURL.path }
+    #expect(hasResDir)
+
+    let reqOverridden = OriginalHostCompiler.Request(
+        moduleName: "MixedHostApp",
+        executableName: "MixedHostApp",
+        destination: destWithRes,
+        configuration: .debug,
+        swiftSources: [],
+        objcSources: [URL(fileURLWithPath: "/work/App/Crypto/Bridge.m")],
+        extraObjCFlags: ["-resource-dir", "/custom/clang"],
+        outputExecutableURL: URL(fileURLWithPath: "/work/out/MixedHostApp")
+    )
+    let objcOverridden = OriginalHostCompiler.buildObjCCompileArguments(
+        for: URL(fileURLWithPath: "/work/App/Crypto/Bridge.m"),
+        to: URL(fileURLWithPath: "/work/out/host-0.o"),
+        request: reqOverridden,
+        sdkRoot: "/sdk/iPhoneSimulator.sdk"
+    )
+    #expect(!objcOverridden.contains(clangRes.standardizedFileURL.path))
+    #expect(objcOverridden.contains("/custom/clang"))
 }

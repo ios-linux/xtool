@@ -77,7 +77,7 @@ struct SDKBuilder {
     let mode: Mode
 
     // bump this when the sdk builder logic changes
-    static let sdkEpoch = 4
+    static let sdkEpoch = 5
 
     // tag from https://github.com/xtool-org/darwin-tools-linux-llvm
     static let darwinToolsVersion = "1.1.0"
@@ -388,6 +388,42 @@ struct SDKBuilder {
         )
         // set -x
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ld64.path)
+        try installBitcodeStripShim(in: toolsetDir)
+    }
+
+    /// Provides a Mach-O pass-through `bitcode_strip` in `toolset/bin` so Swift Build's
+    /// `CopySwiftLibs` succeeds if `STRIP_BITCODE_FROM_COPIED_FILES` is explicitly enabled
+    /// on Linux (bitcode was removed in Xcode 14+ and no Apple bitcode segments exist).
+    private func installBitcodeStripShim(in toolsetDir: URL) throws {
+        let shim = toolsetDir.appending(path: "bin/bitcode_strip")
+        try """
+        #!/bin/sh
+        set -eu
+        input=""
+        output=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -o)
+                    shift
+                    output="${1:-}"
+                    ;;
+                -r|-m|-l|-*)
+                    ;;
+                *)
+                    if [ -z "$input" ]; then
+                        input="$1"
+                    fi
+                    ;;
+            esac
+            shift
+        done
+        if [ -z "$input" ] || [ -z "$output" ]; then
+            echo "bitcode_strip: expected <input> -o <output>" >&2
+            exit 2
+        fi
+        exec cp -f "$input" "$output"
+        """.write(to: shim, atomically: false, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shim.path)
     }
 
     private func installMacros(in output: URL) async throws {
@@ -778,6 +814,7 @@ struct SDKBuilder {
             atPath: pluginServer.path,
             withDestinationPath: "../../../../../../OpenAppleMacrosServer"
         )
+        try installPlatformResourceToolShims(in: bin)
 
         let hostDir = platformDir.appendingPathComponent("Developer/usr/lib/swift/host")
         let pluginsDir = hostDir.appendingPathComponent("plugins")
@@ -788,6 +825,56 @@ struct SDKBuilder {
             atPath: pluginsDir.path,
             withDestinationPath: "../../../../../../../../OpenAppleMacrosPlugins"
         )
+    }
+
+    /// Installs executable forwarding shims for Apple resource compilers in the platform's
+    /// `Developer/usr/bin` so SwiftPM Swift Build packages with `.xcassets`, `.xib`,
+    /// `.storyboard`, `.xcdatamodeld`, or `.xcstrings` resolve executable host tools.
+    private func installPlatformResourceToolShims(in bin: URL) throws {
+        let actoolBody = """
+        #!/bin/sh
+        set -eu
+        if [ -n "${XTOOL_ACTOOL:-}" ]; then
+            exec "$XTOOL_ACTOOL" "$@"
+        fi
+        self_dir="$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)"
+        clean_path=""
+        old_ifs="$IFS"
+        IFS=":"
+        for entry in ${PATH:-}; do
+            [ -n "$entry" ] || continue
+            resolved="$(CDPATH= cd -P "$entry" 2>/dev/null && pwd -P || printf '%s' "$entry")"
+            [ "$resolved" = "$self_dir" ] && continue
+            clean_path="${clean_path:+$clean_path:}$entry"
+        done
+        IFS="$old_ifs"
+        PATH="$clean_path"
+        export PATH
+        exec actool "$@"
+        """
+        let shims: [(String, String)] = [
+            ("actool", actoolBody),
+            ("ibtool", x86SimToolShim(envVar: "XTOOL_IBTOOL", subcommand: "ibtool")),
+            ("momc", x86SimToolShim(envVar: "XTOOL_MOMC", subcommand: "momc")),
+            ("xcstringstool", x86SimToolShim(envVar: "XTOOL_XCSTRINGSTOOL", subcommand: "xcstringstool")),
+        ]
+        for (name, body) in shims {
+            let dest = bin.appendingPathComponent(name)
+            guard !FileManager.default.fileExists(atPath: dest.path) else { continue }
+            try body.write(to: dest, atomically: false, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
+        }
+    }
+
+    private func x86SimToolShim(envVar: String, subcommand: String) -> String {
+        """
+        #!/bin/sh
+        set -eu
+        if [ -n "${\(envVar):-}" ]; then
+            exec "$\(envVar)" "$@"
+        fi
+        exec x86sim tool \(subcommand) "$@"
+        """
     }
 
     /// Removes unneeded files from a copy of Xcode.app that's owned by xtool.
@@ -836,6 +923,9 @@ struct SDKBuilder {
         // stub out codesign as /bin/true (SwiftBuild often emits CodeSign tasks, e.g. when
         // building for sim). we sign post-build.
         defaultProperties["CODESIGN"] = "true"
+        // Bitcode was removed in Xcode 14+; disabling strip avoids CopySwiftLibs failing
+        // on Linux SwiftPM test bundles when no Apple bitcode_strip binary is present.
+        defaultProperties["STRIP_BITCODE_FROM_COPIED_FILES"] = "NO"
         plist["DefaultProperties"] = defaultProperties
 
         let newData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
@@ -987,6 +1077,9 @@ struct SDKEntry {
         E("Platforms", ["iPhoneOS", "MacOSX", "iPhoneSimulator"].map {
             E("\($0).platform", [
                 E("Info.plist"),
+                E("Library", [
+                    E("Application Support"),
+                ]),
                 E("Developer", [
                     E("SDKs"),
                     E("Library", [

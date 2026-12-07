@@ -216,6 +216,40 @@ struct SDKBuilderTests {
         let manifest = fixture.output.appending(path: "\(fixture.macPlatformPath)/Info.plist")
         let contents = try String(contentsOf: manifest, encoding: .utf8)
         #expect(contents.contains("SWIFT_RESOURCE_DIR"))
+        #expect(contents.contains("STRIP_BITCODE_FROM_COPIED_FILES"))
+    }
+
+    @Test func slimImportPreservesApplicationSupportStubsAndInstallsResourceToolShims() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.addSDK("iPhoneOS", withManifest: true)
+        try fixture.addSDK("iPhoneSimulator", withManifest: true)
+
+        let stubDir = fixture.app.appending(
+            path: "Contents/Developer/Platforms/iPhoneSimulator.platform/Library/Application Support/MessagesApplicationExtensionStub"
+        )
+        try FileManager.default.createDirectory(at: stubDir, withIntermediateDirectories: true)
+        let stubPayload = Data([0xCF, 0xFA, 0xED, 0xFE])
+        try stubPayload.write(to: stubDir.appending(path: "MessagesApplicationExtensionStub"))
+
+        _ = try await fixture.importDeveloper(mode: .buildSlim)
+
+        let installedStub = fixture.output.appending(
+            path: "Developer/Platforms/iPhoneSimulator.platform/Library/Application Support/MessagesApplicationExtensionStub/MessagesApplicationExtensionStub"
+        )
+        #expect(try Data(contentsOf: installedStub) == stubPayload)
+
+        let manifest = fixture.output.appending(path: "Developer/Platforms/iPhoneSimulator.platform/Info.plist")
+        let manifestData = try Data(contentsOf: manifest)
+        let plist = try #require(PropertyListSerialization.propertyList(from: manifestData, format: nil) as? [String: Any])
+        let defaults = try #require(plist["DefaultProperties"] as? [String: Any])
+        #expect(defaults["STRIP_BITCODE_FROM_COPIED_FILES"] as? String == "NO")
+
+        let simBin = fixture.output.appending(path: "Developer/Platforms/iPhoneSimulator.platform/Developer/usr/bin")
+        for tool in ["actool", "ibtool", "momc", "xcstringstool"] {
+            let path = simBin.appending(path: tool).path
+            #expect(FileManager.default.isExecutableFile(atPath: path))
+        }
     }
 
     @Test func normalImportRequiresMacOSSDK() async throws {

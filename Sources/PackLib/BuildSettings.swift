@@ -97,6 +97,13 @@ public struct BuildSettings: Sendable {
     public static func swiftcURL() async throws -> FilePath {
         try await _swiftcURL.value
     }
+    private static let _clangURL = Task {
+        try await FilePath(xcrun(["-f", "clang"]))
+    }
+
+    public static func clangURL() async throws -> FilePath {
+        try await _clangURL.value
+    }
     #else
     public static func swiftURL() async throws -> FilePath {
         try await FilePath(ToolRegistry.locate("swift")).orThrow(StringError("Got bad path for swift executable"))
@@ -104,6 +111,21 @@ public struct BuildSettings: Sendable {
 
     public static func swiftcURL() async throws -> FilePath {
         try await FilePath(ToolRegistry.locate("swiftc")).orThrow(StringError("Got bad path for swiftc executable"))
+    }
+
+    /// Prefers the clang shipped alongside the active Swift toolchain so Darwin SDK
+    /// module maps match the host toolchain's builtin headers copied by `xtool sdk install`.
+    public static func clangURL() async throws -> FilePath {
+        if let swiftc = try? await ToolRegistry.locate("swiftc") {
+            let resolved = swiftc.resolvingSymlinksInPath()
+            let sibling = resolved.deletingLastPathComponent().appendingPathComponent("clang")
+            if FileManager.default.isExecutableFile(atPath: sibling.path),
+               let path = FilePath(sibling) {
+                return path
+            }
+        }
+        return try await FilePath(ToolRegistry.locate("clang"))
+            .orThrow(StringError("Got bad path for clang executable"))
     }
     #endif
 
@@ -139,7 +161,7 @@ public struct BuildSettings: Sendable {
         return Configuration(
             executable: executable,
             arguments: .init(baseArguments + resolvedBaseOptions + arguments),
-            environment: .inherit.updating(sdkEnvironment),
+            environment: HostToolEnvironment.child().updating(sdkEnvironment),
             platformOptions: .withGracefulShutDown,
         )
     }
