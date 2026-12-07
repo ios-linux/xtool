@@ -739,6 +739,9 @@ struct SDKBuilder {
         if hasManifest {
             try patchPlatformManifest(path: platformDir.appending(path: "Info.plist"))
         }
+        if platformDir.lastPathComponent == "MacOSX.platform" {
+            try patchMacOSSDKSettings(in: sdkRoot)
+        }
 
         /*
          XCTest and Testing.framework are located in *.platform/Developer/{Library/Frameworks,usr/lib} rather than inside
@@ -814,7 +817,7 @@ struct SDKBuilder {
             atPath: pluginServer.path,
             withDestinationPath: "../../../../../../OpenAppleMacrosServer"
         )
-        try installPlatformResourceToolShims(in: bin)
+        try Self.installPlatformResourceToolShims(in: bin)
 
         let hostDir = platformDir.appendingPathComponent("Developer/usr/lib/swift/host")
         let pluginsDir = hostDir.appendingPathComponent("plugins")
@@ -829,13 +832,84 @@ struct SDKBuilder {
 
     /// Installs executable forwarding shims for Apple resource compilers in the platform's
     /// `Developer/usr/bin` so SwiftPM Swift Build packages with `.xcassets`, `.xib`,
-    /// `.storyboard`, `.xcdatamodeld`, or `.xcstrings` resolve executable host tools.
-    private func installPlatformResourceToolShims(in bin: URL) throws {
-        let actoolBody = """
+    /// `.storyboard`, `.xcdatamodeld`, or `.xcstrings` resolve executable host tools even
+    /// under Swift Build's restricted task `PATH`.
+    static func installPlatformResourceToolShims(
+        in bin: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
+        let bakedActool = resolveHostExecutable(
+            named: "actool",
+            envVars: ["XTOOL_ACTOOL", "ACTOOL_BIN"],
+            excludingDir: bin,
+            environment: environment
+        )
+        let bakedX86Sim = resolveHostExecutable(
+            named: "x86sim",
+            envVars: ["X86SIM_BIN"],
+            excludingDir: bin,
+            environment: environment
+        )
+        let shims: [(String, String)] = [
+            ("actool", actoolToolShim(bakedActool: bakedActool)),
+            ("ibtool", x86SimToolShim(envVar: "XTOOL_IBTOOL", subcommand: "ibtool", bakedX86Sim: bakedX86Sim)),
+            ("momc", x86SimToolShim(envVar: "XTOOL_MOMC", subcommand: "momc", bakedX86Sim: bakedX86Sim)),
+            ("xcstringstool", x86SimToolShim(envVar: "XTOOL_XCSTRINGSTOOL", subcommand: "xcstringstool", bakedX86Sim: bakedX86Sim)),
+        ]
+        for (name, body) in shims {
+            let dest = bin.appendingPathComponent(name)
+            guard !FileManager.default.fileExists(atPath: dest.path) else { continue }
+            try body.write(to: dest, atomically: false, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
+        }
+    }
+
+    private static func resolveHostExecutable(
+        named name: String,
+        envVars: [String],
+        excludingDir: URL,
+        environment: [String: String]
+    ) -> String? {
+        let excludedPath = excludingDir.standardizedFileURL.resolvingSymlinksInPath().path
+        for key in envVars {
+            if let candidate = environment[key], !candidate.isEmpty,
+               FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        var searchDirs: [String] = []
+        if let pathEnv = environment["PATH"] {
+            searchDirs.append(contentsOf: pathEnv.split(separator: ":").map(String.init))
+        }
+        if let home = environment["HOME"], !home.isEmpty {
+            searchDirs.append("\(home)/.local/bin")
+        }
+        searchDirs.append(contentsOf: ["/usr/local/bin", "/usr/bin"])
+        for dir in searchDirs where !dir.isEmpty {
+            let resolvedDir = URL(fileURLWithPath: dir).standardizedFileURL.resolvingSymlinksInPath().path
+            if resolvedDir == excludedPath { continue }
+            let candidate = URL(fileURLWithPath: dir).appendingPathComponent(name).path
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func actoolToolShim(bakedActool: String?) -> String {
+        let bakedLiteral = bakedActool.map(shellQuote) ?? "''"
+        return """
         #!/bin/sh
         set -eu
-        if [ -n "${XTOOL_ACTOOL:-}" ]; then
+        if [ -n "${XTOOL_ACTOOL:-}" ] && [ -x "$XTOOL_ACTOOL" ]; then
             exec "$XTOOL_ACTOOL" "$@"
+        fi
+        if [ -n "${ACTOOL_BIN:-}" ] && [ -x "$ACTOOL_BIN" ]; then
+            exec "$ACTOOL_BIN" "$@"
         fi
         self_dir="$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)"
         clean_path=""
@@ -848,32 +922,52 @@ struct SDKBuilder {
             clean_path="${clean_path:+$clean_path:}$entry"
         done
         IFS="$old_ifs"
-        PATH="$clean_path"
-        export PATH
-        exec actool "$@"
+        if [ -n "$clean_path" ]; then
+            found="$(PATH="$clean_path" command -v actool 2>/dev/null || true)"
+            if [ -n "$found" ] && [ -x "$found" ]; then
+                PATH="$clean_path" exec "$found" "$@"
+            fi
+        fi
+        baked=\(bakedLiteral)
+        if [ -n "$baked" ] && [ -x "$baked" ]; then
+            exec "$baked" "$@"
+        fi
+        for candidate in "${HOME:-}/.local/bin/actool" /usr/local/bin/actool /usr/bin/actool; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+                exec "$candidate" "$@"
+            fi
+        done
+        echo "xtool actool shim: no executable actool found (set XTOOL_ACTOOL or ACTOOL_BIN)" >&2
+        exit 127
         """
-        let shims: [(String, String)] = [
-            ("actool", actoolBody),
-            ("ibtool", x86SimToolShim(envVar: "XTOOL_IBTOOL", subcommand: "ibtool")),
-            ("momc", x86SimToolShim(envVar: "XTOOL_MOMC", subcommand: "momc")),
-            ("xcstringstool", x86SimToolShim(envVar: "XTOOL_XCSTRINGSTOOL", subcommand: "xcstringstool")),
-        ]
-        for (name, body) in shims {
-            let dest = bin.appendingPathComponent(name)
-            guard !FileManager.default.fileExists(atPath: dest.path) else { continue }
-            try body.write(to: dest, atomically: false, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
-        }
     }
 
-    private func x86SimToolShim(envVar: String, subcommand: String) -> String {
-        """
+    private static func x86SimToolShim(envVar: String, subcommand: String, bakedX86Sim: String?) -> String {
+        let bakedLiteral = bakedX86Sim.map(shellQuote) ?? "''"
+        return """
         #!/bin/sh
         set -eu
-        if [ -n "${\(envVar):-}" ]; then
+        if [ -n "${\(envVar):-}" ] && [ -x "$\(envVar)" ]; then
             exec "$\(envVar)" "$@"
         fi
-        exec x86sim tool \(subcommand) "$@"
+        if [ -n "${X86SIM_BIN:-}" ] && [ -x "$X86SIM_BIN" ]; then
+            exec "$X86SIM_BIN" tool \(subcommand) "$@"
+        fi
+        found="$(command -v x86sim 2>/dev/null || true)"
+        if [ -n "$found" ] && [ -x "$found" ]; then
+            exec "$found" tool \(subcommand) "$@"
+        fi
+        baked=\(bakedLiteral)
+        if [ -n "$baked" ] && [ -x "$baked" ]; then
+            exec "$baked" tool \(subcommand) "$@"
+        fi
+        for candidate in "${HOME:-}/.local/bin/x86sim" /usr/local/bin/x86sim /usr/bin/x86sim; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+                exec "$candidate" tool \(subcommand) "$@"
+            fi
+        done
+        echo "xtool \(subcommand) shim: no executable x86sim found (set \(envVar) or X86SIM_BIN)" >&2
+        exit 127
         """
     }
 
@@ -926,11 +1020,44 @@ struct SDKBuilder {
         // Bitcode was removed in Xcode 14+; disabling strip avoids CopySwiftLibs failing
         // on Linux SwiftPM test bundles when no Apple bitcode_strip binary is present.
         defaultProperties["STRIP_BITCODE_FROM_COPIED_FILES"] = "NO"
+        if path.deletingLastPathComponent().lastPathComponent == "MacOSX.platform" {
+            // SwiftBuild's ProcessProductPackagingDER hardcodes `/usr/bin/derq`, which does not
+            // exist on Linux. Disabling SwiftBuild-side code signing for MacOSX avoids spawning
+            // `/usr/bin/derq` while keeping post-build packaging intact.
+            defaultProperties["CODE_SIGNING_ALLOWED"] = "NO"
+            defaultProperties["CODE_SIGNING_REQUIRED"] = "NO"
+        }
         plist["DefaultProperties"] = defaultProperties
 
         let newData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         // a non-atomic write would modify the shared inode that's hard-linked from Xcode.app
         try newData.write(to: path, options: .atomic)
+    }
+
+    private func patchMacOSSDKSettings(in sdkRoot: URL) throws {
+        let resolvedRoot = sdkRoot.resolvingSymlinksInPath()
+        let plistURL = resolvedRoot.appending(path: "SDKSettings.plist")
+        if FileManager.default.fileExists(atPath: plistURL.path),
+           let data = try? Data(contentsOf: plistURL),
+           var plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+            var custom = (plist["CustomProperties"] as? [String: Any]) ?? [:]
+            custom["CODE_SIGNING_ALLOWED"] = "NO"
+            custom["CODE_SIGNING_REQUIRED"] = "NO"
+            plist["CustomProperties"] = custom
+            let updated = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try updated.write(to: plistURL, options: .atomic)
+        }
+        let jsonURL = resolvedRoot.appending(path: "SDKSettings.json")
+        if FileManager.default.fileExists(atPath: jsonURL.path),
+           let data = try? Data(contentsOf: jsonURL),
+           var json = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            var custom = (json["CustomProperties"] as? [String: Any]) ?? [:]
+            custom["CODE_SIGNING_ALLOWED"] = "NO"
+            custom["CODE_SIGNING_REQUIRED"] = "NO"
+            json["CustomProperties"] = custom
+            let updated = try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
+            try updated.write(to: jsonURL, options: .atomic)
+        }
     }
 
     // returns the number of files we actually want to keep,
