@@ -857,11 +857,35 @@ struct SDKBuilder {
             excludingDir: bin,
             environment: environment
         )
+        let bakedHome = environment["HOME"].flatMap { $0.isEmpty ? nil : $0 }
+        let bakedData = environment["X86SIM_DATA"].flatMap { $0.isEmpty ? nil : $0 }
+        let bakedCache = environment["X86SIM_CACHE"].flatMap { $0.isEmpty ? nil : $0 }
         let shims: [(String, String)] = [
             ("actool", actoolToolShim(bakedActool: bakedActool)),
-            ("ibtool", x86SimToolShim(envVar: "XTOOL_IBTOOL", subcommand: "ibtool", bakedX86Sim: bakedX86Sim)),
-            ("momc", x86SimToolShim(envVar: "XTOOL_MOMC", subcommand: "momc", bakedX86Sim: bakedX86Sim)),
-            ("xcstringstool", x86SimToolShim(envVar: "XTOOL_XCSTRINGSTOOL", subcommand: "xcstringstool", bakedX86Sim: bakedX86Sim)),
+            ("ibtool", x86SimToolShim(
+                envVar: "XTOOL_IBTOOL",
+                subcommand: "ibtool",
+                bakedX86Sim: bakedX86Sim,
+                bakedHome: bakedHome,
+                bakedData: bakedData,
+                bakedCache: bakedCache
+            )),
+            ("momc", x86SimToolShim(
+                envVar: "XTOOL_MOMC",
+                subcommand: "momc",
+                bakedX86Sim: bakedX86Sim,
+                bakedHome: bakedHome,
+                bakedData: bakedData,
+                bakedCache: bakedCache
+            )),
+            ("xcstringstool", x86SimToolShim(
+                envVar: "XTOOL_XCSTRINGSTOOL",
+                subcommand: "xcstringstool",
+                bakedX86Sim: bakedX86Sim,
+                bakedHome: bakedHome,
+                bakedData: bakedData,
+                bakedCache: bakedCache
+            )),
         ]
         for (name, body) in shims {
             let dest = bin.appendingPathComponent(name)
@@ -949,11 +973,44 @@ struct SDKBuilder {
         """
     }
 
-    private static func x86SimToolShim(envVar: String, subcommand: String, bakedX86Sim: String?) -> String {
+    private static func x86SimToolShim(
+        envVar: String,
+        subcommand: String,
+        bakedX86Sim: String?,
+        bakedHome: String?,
+        bakedData: String?,
+        bakedCache: String?
+    ) -> String {
         let bakedLiteral = bakedX86Sim.map(shellQuote) ?? "''"
+        let homeLiteral = bakedHome.map(shellQuote) ?? "''"
+        let dataLiteral = bakedData.map(shellQuote) ?? "''"
+        let cacheLiteral = bakedCache.map(shellQuote) ?? "''"
         return """
         #!/bin/sh
         set -eu
+        if [ -z "${HOME:-}" ]; then
+            baked_home=\(homeLiteral)
+            if [ -n "$baked_home" ]; then
+                HOME="$baked_home"
+            else
+                HOME="${TMPDIR:-/tmp}"
+            fi
+            export HOME
+        fi
+        if [ -z "${X86SIM_DATA:-}" ]; then
+            baked_data=\(dataLiteral)
+            if [ -n "$baked_data" ]; then
+                X86SIM_DATA="$baked_data"
+                export X86SIM_DATA
+            fi
+        fi
+        if [ -z "${X86SIM_CACHE:-}" ]; then
+            baked_cache=\(cacheLiteral)
+            if [ -n "$baked_cache" ]; then
+                X86SIM_CACHE="$baked_cache"
+                export X86SIM_CACHE
+            fi
+        fi
         if [ -n "${\(envVar):-}" ] && [ -x "$\(envVar)" ]; then
             exec "$\(envVar)" "$@"
         fi
