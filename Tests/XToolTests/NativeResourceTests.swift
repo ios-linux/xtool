@@ -191,7 +191,7 @@ private func makeThinDylib(cpuType: UInt32 = 0x0100000C, platform: UInt32 = 2) -
         _ = try PackSchema(yamlData: Data(badHostYAML.utf8))
         Issue.record("Expected unknown key host.scriptPhases to be rejected")
     } catch {
-        #expect(error.localizedDescription.contains("host.scriptPhases"))
+        #expect(String(describing: error).contains("host.scriptPhases"))
     }
 
     let badTopYAML = """
@@ -203,7 +203,7 @@ private func makeThinDylib(cpuType: UInt32 = 0x0100000C, platform: UInt32 = 2) -
         _ = try PackSchema(yamlData: Data(badTopYAML.utf8))
         Issue.record("Expected unknown top-level key to be rejected")
     } catch {
-        #expect(error.localizedDescription.contains("unsupportedTopKey"))
+        #expect(String(describing: error).contains("unsupportedTopKey"))
     }
 }
 
