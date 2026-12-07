@@ -979,9 +979,10 @@ import Yams
     #expect(objcArgs.contains("-DQUAL_OBJC=1"))
 
     // Verify Objective-C compile forwards -resource-dir from clangResourceDirPath unless overridden.
-    let tmpSDK = FileManager.default.temporaryDirectory
+    let tmpRoot = FileManager.default.temporaryDirectory
         .appendingPathComponent("xtool-objc-resdir-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: tmpSDK) }
+    let tmpSDK = tmpRoot.appendingPathComponent("darwin.xtoolsdk", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpRoot) }
     let clangRes = tmpSDK.appendingPathComponent("Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang")
     let darwinRT = clangRes.appendingPathComponent("lib/darwin")
     try FileManager.default.createDirectory(at: darwinRT, withIntermediateDirectories: true)
