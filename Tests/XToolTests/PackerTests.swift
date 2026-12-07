@@ -94,3 +94,43 @@ import Testing
         )
     }
 }
+
+@Test func normalizeInfoPlistUsesMacOSKeysForMacOSTriple() {
+    let base: [String: Sendable] = [
+        "CFBundleExecutable": "ProbeKit",
+        "CFBundleIdentifier": "com.example.probekit",
+        "MinimumOSVersion": "17.0",
+        "UIDeviceFamily": [1, 2],
+        "UILaunchScreen": [:] as [String: Sendable],
+        "UISupportedInterfaceOrientations": ["UIInterfaceOrientationPortrait"],
+        "UISupportedInterfaceOrientations~ipad": ["UIInterfaceOrientationPortrait"],
+    ]
+
+    let macInfo = Packer.normalizeInfoPlist(
+        base,
+        productType: .application,
+        triple: "arm64-apple-macosx26.0",
+        iconPath: nil
+    )
+    #expect(macInfo["CFBundleSupportedPlatforms"] as? [String] == ["MacOSX"])
+    #expect(macInfo["LSMinimumSystemVersion"] as? String == "26.0")
+    #expect(macInfo["MinimumOSVersion"] == nil)
+    #expect(macInfo["UIDeviceFamily"] == nil)
+    #expect(macInfo["UILaunchScreen"] == nil)
+    #expect(macInfo["UISupportedInterfaceOrientations"] == nil)
+    #expect(macInfo["UISupportedInterfaceOrientations~ipad"] == nil)
+    #expect(macInfo["LSRequiresIPhoneOS"] == nil)
+    #expect(macInfo["UIRequiredDeviceCapabilities"] == nil)
+
+    let iosInfo = Packer.normalizeInfoPlist(
+        base,
+        productType: .application,
+        triple: "arm64-apple-ios",
+        iconPath: nil
+    )
+    #expect(iosInfo["CFBundleSupportedPlatforms"] as? [String] == ["iPhoneOS"])
+    #expect(iosInfo["LSRequiresIPhoneOS"] as? Bool == true)
+    #expect(iosInfo["UIRequiredDeviceCapabilities"] as? [String] == ["arm64"])
+    #expect(iosInfo["MinimumOSVersion"] as? String == "17.0")
+    #expect(iosInfo["LSMinimumSystemVersion"] == nil)
+}
