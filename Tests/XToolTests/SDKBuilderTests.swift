@@ -244,6 +244,12 @@ struct SDKBuilderTests {
         let plist = try #require(PropertyListSerialization.propertyList(from: manifestData, format: nil) as? [String: Any])
         let defaults = try #require(plist["DefaultProperties"] as? [String: Any])
         #expect(defaults["STRIP_BITCODE_FROM_COPIED_FILES"] as? String == "NO")
+        #expect(defaults["SWIFT_STDLIB_TOOL_STRIP_BITCODE"] as? String == "NO")
+
+        let toolchainBitcodeStrip = fixture.output.appending(
+            path: "Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/bitcode_strip"
+        ).path
+        #expect(FileManager.default.isExecutableFile(atPath: toolchainBitcodeStrip))
 
         let simBin = fixture.output.appending(path: "Developer/Platforms/iPhoneSimulator.platform/Developer/usr/bin")
         for tool in ["actool", "ibtool", "momc", "xcstringstool"] {

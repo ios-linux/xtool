@@ -395,7 +395,10 @@ struct SDKBuilder {
     /// `CopySwiftLibs` succeeds if `STRIP_BITCODE_FROM_COPIED_FILES` is explicitly enabled
     /// on Linux (bitcode was removed in Xcode 14+ and no Apple bitcode segments exist).
     private func installBitcodeStripShim(in toolsetDir: URL) throws {
-        let shim = toolsetDir.appending(path: "bin/bitcode_strip")
+        let binDir = toolsetDir.appending(path: "bin")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let shim = binDir.appending(path: "bitcode_strip")
+        guard !FileManager.default.fileExists(atPath: shim.path) else { return }
         try """
         #!/bin/sh
         set -eu
@@ -691,6 +694,10 @@ struct SDKBuilder {
         guard dev.appending(path: swiftResources).dirExists else {
             throw Console.Error("Could not find Swift resources in XcodeDefault.xctoolchain")
         }
+        // Also place pass-through `bitcode_strip` in the toolchain's `usr/bin` so
+        // `SwiftStdLibTool` (`CopySwiftLibs`) finds it even if a target forces
+        // `SWIFT_STDLIB_TOOL_STRIP_BITCODE=YES` (#25).
+        try installBitcodeStripShim(in: dev.appending(path: "Toolchains/XcodeDefault.xctoolchain/usr"))
 
         var triples: [String: SDKDefinition.Triple] = [:]
         for platform in Platform.allCases {
@@ -1017,9 +1024,11 @@ struct SDKBuilder {
         // stub out codesign as /bin/true (SwiftBuild often emits CodeSign tasks, e.g. when
         // building for sim). we sign post-build.
         defaultProperties["CODESIGN"] = "true"
-        // Bitcode was removed in Xcode 14+; disabling strip avoids CopySwiftLibs failing
-        // on Linux SwiftPM test bundles when no Apple bitcode_strip binary is present.
+        // Bitcode was removed in Xcode 14+; disabling strip in both CopyFiles and
+        // SwiftStdLibTool (`CopySwiftLibs`) avoids failing on Linux SwiftPM `.xctest`
+        // bundles with `Passed --strip-bitcode without --strip-bitcode-tool` (#25).
         defaultProperties["STRIP_BITCODE_FROM_COPIED_FILES"] = "NO"
+        defaultProperties["SWIFT_STDLIB_TOOL_STRIP_BITCODE"] = "NO"
         if path.deletingLastPathComponent().lastPathComponent == "MacOSX.platform" {
             // SwiftBuild's ProcessProductPackagingDER hardcodes `/usr/bin/derq`, which does not
             // exist on Linux. Disabling SwiftBuild-side code signing for MacOSX avoids spawning
