@@ -225,7 +225,7 @@ struct RemediationWaveTests {
     }
 
     @Test func sdkBuilderPinsForkedOpenAppleMacrosVersion() {
-        #expect(SDKBuilder.oamVersion == "1.5.0-x86sim.1")
+        #expect(SDKBuilder.oamVersion == "1.5.0-x86sim.2")
     }
 
     @Test func signCommandVerifiesAdHocMachOAndDMGSignatures() throws {
