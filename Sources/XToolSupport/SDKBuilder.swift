@@ -82,7 +82,7 @@ struct SDKBuilder {
     // tag from https://github.com/xtool-org/darwin-tools-linux-llvm
     static let darwinToolsVersion = "1.1.0"
     // tag from https://github.com/ios-linux/OpenAppleMacros
-    static let oamVersion = "1.5.0-x86sim.2"
+    static let oamVersion = "1.5.0-x86sim.3"
 
     static var currentSDKVersion: String {
         """
