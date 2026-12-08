@@ -56,6 +56,7 @@ public struct TauriConfig: Sendable, Equatable {
     public let version: String
     public let identifier: String
     public let mainBinaryName: String?
+    public let hasExplicitMainBinaryName: Bool
     public let icons: [String]
     public let resources: [TauriResourceMapping]
     public let externalBins: [String]
@@ -79,6 +80,7 @@ public struct TauriConfig: Sendable, Equatable {
         version: String,
         identifier: String,
         mainBinaryName: String? = nil,
+        hasExplicitMainBinaryName: Bool? = nil,
         icons: [String] = [],
         resources: [TauriResourceMapping] = [],
         externalBins: [String] = [],
@@ -93,6 +95,7 @@ public struct TauriConfig: Sendable, Equatable {
         self.version = version
         self.identifier = identifier
         self.mainBinaryName = mainBinaryName
+        self.hasExplicitMainBinaryName = hasExplicitMainBinaryName ?? (mainBinaryName != nil)
         self.icons = icons
         self.resources = resources
         self.externalBins = externalBins
@@ -181,9 +184,9 @@ public struct TauriConfig: Sendable, Equatable {
             throw StringError("tauri.conf.json is missing bundle 'identifier'.")
         }
 
-        let mainBinaryName = nonEmptyString(root["mainBinaryName"])
-            ?? cargoMeta.defaultRun
-            ?? cargoMeta.binName
+        let explicitMainBinaryName = nonEmptyString(root["mainBinaryName"])
+        let mainBinaryName = explicitMainBinaryName
+            ?? cargoMeta.defaultBinaryName(in: configDirectory)
 
         let icons = stringArray(bundle["icon"])
         let externalBins = stringArray(bundle["externalBin"])
@@ -217,6 +220,7 @@ public struct TauriConfig: Sendable, Equatable {
             version: version,
             identifier: identifier,
             mainBinaryName: mainBinaryName,
+            hasExplicitMainBinaryName: explicitMainBinaryName != nil,
             icons: icons,
             resources: resources,
             externalBins: externalBins,
@@ -309,11 +313,38 @@ public struct TauriConfig: Sendable, Equatable {
         return raw
     }
 
+    private struct CargoBinEntry {
+        var name: String?
+        var path: String?
+    }
+
     private struct CargoPackageMetadata {
         var name: String?
         var version: String?
         var defaultRun: String?
-        var binName: String?
+        var bins: [CargoBinEntry] = []
+
+        func defaultBinaryName(in configDir: URL) -> String? {
+            if let defaultRun, !defaultRun.isEmpty {
+                return defaultRun
+            }
+            if let mainBin = bins.first(where: { entry in
+                guard let path = entry.path else { return false }
+                let normalized = path.hasPrefix("./") ? String(path.dropFirst(2)) : path
+                return normalized == "src/main.rs"
+            }), let binName = mainBin.name, !binName.isEmpty {
+                return binName
+            }
+            let implicitMain = configDir.appendingPathComponent("src/main.rs")
+            if FileManager.default.fileExists(atPath: implicitMain.path), let name, !name.isEmpty {
+                return name
+            }
+            let namedBins = bins.compactMap(\.name).filter { !$0.isEmpty }
+            if namedBins.count == 1 {
+                return namedBins[0]
+            }
+            return name
+        }
     }
 
     private static func readCargoPackageMetadata(in configDir: URL) -> CargoPackageMetadata {
@@ -329,6 +360,9 @@ public struct TauriConfig: Sendable, Equatable {
             if line.isEmpty { continue }
             if line.hasPrefix("[") && line.hasSuffix("]") {
                 section = line
+                if section == "[[bin]]" {
+                    meta.bins.append(CargoBinEntry())
+                }
                 continue
             }
             guard let eq = line.firstIndex(of: "=") else { continue }
@@ -342,8 +376,10 @@ public struct TauriConfig: Sendable, Equatable {
                 if key == "name" && meta.name == nil { meta.name = val }
                 if key == "version" && meta.version == nil { meta.version = val }
                 if key == "default-run" && meta.defaultRun == nil { meta.defaultRun = val }
-            } else if section == "[[bin]]" {
-                if key == "name" && meta.binName == nil { meta.binName = val }
+            } else if section == "[[bin]]", !meta.bins.isEmpty {
+                let idx = meta.bins.count - 1
+                if key == "name" && meta.bins[idx].name == nil { meta.bins[idx].name = val }
+                if key == "path" && meta.bins[idx].path == nil { meta.bins[idx].path = val }
             }
         }
         return meta
@@ -434,7 +470,17 @@ public struct TauriBundler: Sendable {
         try fm.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
 
         // 1. Copy main executable into Contents/MacOS/<executableName> with 0755 permissions.
-        let executableURL = macOSDir.appendingPathComponent(config.executableName)
+        // Prefer an explicit `mainBinaryName` from tauri.conf.json; otherwise honor the explicit
+        // `--binary` filename so helper `[[bin]]` targets in Cargo.toml never hijack CFBundleExecutable.
+        let resolvedExecutableName: String
+        if config.hasExplicitMainBinaryName, let explicit = config.mainBinaryName, !explicit.isEmpty {
+            resolvedExecutableName = explicit
+        } else if let explicitBinary = options.binaryURL {
+            resolvedExecutableName = explicitBinary.lastPathComponent
+        } else {
+            resolvedExecutableName = config.executableName
+        }
+        let executableURL = macOSDir.appendingPathComponent(resolvedExecutableName)
         try fm.copyItem(at: binaryURL, to: executableURL)
         try makeExecutable(executableURL)
 
@@ -463,7 +509,11 @@ public struct TauriBundler: Sendable {
 
         // 8. Generate and write Contents/Info.plist (merging optional custom Info.plist).
         let infoPlistURL = contentsURL.appendingPathComponent("Info.plist")
-        let plistData = try buildInfoPlist(config: config, iconFileName: iconFileName)
+        let plistData = try buildInfoPlist(
+            config: config,
+            executableName: resolvedExecutableName,
+            iconFileName: iconFileName
+        )
         try plistData.write(to: infoPlistURL, options: .atomic)
 
         // 9. Resolve optional entitlements plist path for downstream signing.
@@ -755,11 +805,15 @@ public struct TauriBundler: Sendable {
 
     // MARK: - Info.plist Generation & Custom Merge
 
-    private func buildInfoPlist(config: TauriConfig, iconFileName: String?) throws -> Data {
+    private func buildInfoPlist(
+        config: TauriConfig,
+        executableName: String,
+        iconFileName: String?
+    ) throws -> Data {
         var plist: [String: Any] = [
             "CFBundleDevelopmentRegion": "English",
             "CFBundleDisplayName": config.productName,
-            "CFBundleExecutable": config.executableName,
+            "CFBundleExecutable": executableName,
             "CFBundleIdentifier": config.identifier,
             "CFBundleInfoDictionaryVersion": "6.0",
             "CFBundleName": config.productName,

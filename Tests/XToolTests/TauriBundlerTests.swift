@@ -287,4 +287,112 @@ struct TauriBundlerTests {
         #expect(dmgData.count > 512)
         #expect(dmgData.subdata(in: (dmgData.count - 512)..<(dmgData.count - 508)) == Data("koly".utf8))
     }
+
+    @Test func multiBinCargoProjectPrefersPackageMainAndExplicitBinaryName() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent("xtool-tauri-multibin-\(UUID().uuidString)", isDirectory: true)
+        let srcTauri = root.appendingPathComponent("src-tauri", isDirectory: true)
+        let srcDir = srcTauri.appendingPathComponent("src", isDirectory: true)
+        let targetDir = srcTauri.appendingPathComponent("target/aarch64-apple-darwin/debug", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        try Data("fn main() {}\n".utf8).write(to: srcDir.appendingPathComponent("main.rs"))
+        try Data(
+            """
+            [package]
+            name = "desktop-suite"
+            version = "1.0.0"
+
+            [[bin]]
+            name = "helper-setup-cli"
+            path = "src/bin/helper.rs"
+            """.utf8
+        ).write(to: srcTauri.appendingPathComponent("Cargo.toml"))
+        try Data(
+            """
+            {
+              "productName": "Desktop Suite",
+              "version": "1.0.0",
+              "identifier": "com.example.desktopsuite"
+            }
+            """.utf8
+        ).write(to: srcTauri.appendingPathComponent("tauri.conf.json"))
+
+        let mainBin = targetDir.appendingPathComponent("desktop-suite")
+        let customBin = targetDir.appendingPathComponent("custom-binary-name")
+        try makeFakeMachOBinary().write(to: mainBin)
+        try makeFakeMachOBinary().write(to: customBin)
+
+        // 1. Auto-discovery ignores helper [[bin]] when src/main.rs exists.
+        let config = try TauriConfig.load(from: root)
+        #expect(config.hasExplicitMainBinaryName == false)
+        #expect(config.executableName == "desktop-suite")
+
+        let autoResult = try TauriBundler().bundle(
+            config: config,
+            options: .init(
+                targetTriple: "aarch64-apple-darwin",
+                configuration: "debug",
+                outputDirectory: root.appendingPathComponent("out-auto", isDirectory: true)
+            )
+        )
+        #expect(autoResult.executableURL.lastPathComponent == "desktop-suite")
+        let autoPlist = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: autoResult.infoPlistURL),
+            options: [],
+            format: nil
+        ) as? [String: Any]
+        #expect(autoPlist?["CFBundleExecutable"] as? String == "desktop-suite")
+
+        // 2. Explicit --binary sets executable name when tauri.conf.json has no mainBinaryName.
+        let explicitBinResult = try TauriBundler().bundle(
+            config: config,
+            options: .init(
+                targetTriple: "aarch64-apple-darwin",
+                configuration: "debug",
+                binaryURL: customBin,
+                outputDirectory: root.appendingPathComponent("out-explicit", isDirectory: true)
+            )
+        )
+        #expect(explicitBinResult.executableURL.lastPathComponent == "custom-binary-name")
+        let explicitPlist = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: explicitBinResult.infoPlistURL),
+            options: [],
+            format: nil
+        ) as? [String: Any]
+        #expect(explicitPlist?["CFBundleExecutable"] as? String == "custom-binary-name")
+
+        // 3. Explicit mainBinaryName in tauri.conf.json overrides --binary filename.
+        try Data(
+            """
+            {
+              "productName": "Desktop Suite",
+              "version": "1.0.0",
+              "identifier": "com.example.desktopsuite",
+              "mainBinaryName": "pinned-main-bin"
+            }
+            """.utf8
+        ).write(to: srcTauri.appendingPathComponent("tauri.conf.json"))
+        let pinnedConfig = try TauriConfig.load(from: root)
+        #expect(pinnedConfig.hasExplicitMainBinaryName == true)
+        let pinnedResult = try TauriBundler().bundle(
+            config: pinnedConfig,
+            options: .init(
+                targetTriple: "aarch64-apple-darwin",
+                configuration: "debug",
+                binaryURL: customBin,
+                outputDirectory: root.appendingPathComponent("out-pinned", isDirectory: true)
+            )
+        )
+        #expect(pinnedResult.executableURL.lastPathComponent == "pinned-main-bin")
+        let pinnedPlist = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: pinnedResult.infoPlistURL),
+            options: [],
+            format: nil
+        ) as? [String: Any]
+        #expect(pinnedPlist?["CFBundleExecutable"] as? String == "pinned-main-bin")
+    }
 }
